@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "strict": true,
+    "outDir": ".test-out",
+    "rootDir": ".",
+    "skipLibCheck": true
+  },
+  "include": [
+    "assets/scripts/domain/**/*.ts",
+    "tests/logic/**/*.ts"
+  ]
+}

@@ -1,0 +1,9 @@
+.tools/
+node_modules/
+library/
+temp/
+local/
+profiles/
+build/
+.test-out/
+.DS_Store
