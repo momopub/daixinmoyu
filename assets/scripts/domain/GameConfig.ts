@@ -188,25 +188,38 @@ export const INTRO_NOTIFICATIONS: readonly string[] = [
 ];
 
 /* ============ 八、各关参数配置段（Batch 2/4/5/6 逐批充实） ============ */
-/** 第 1 关：带薪如厕（V2.1 完全体参数，Batch 2 接入） */
+/** 第 1 关：带薪如厕（V2.1 完全体参数，Batch 2 已接入） */
 export const STALL_PARAMS = {
  /** 基础秒薪：刷手机 ￥1.40/s，收起 ￥0.60/s */
  browsePayPerSec: 1.4,
  idlePayPerSec: 0.6,
- /** 单次事件奖励 ￥3~4 */
+ /** 单次事件奖励 ￥3~4（答对/捂外放；IRng 抽取） */
  eventBonusRange: [3, 4] as const,
  /** 活动脚踝冷却 3 秒（修复原型痛点①） */
  stretchCooldownSec: 3,
+ /** 活动脚踝单次缓解腿麻量 */
+ stretchRelief: 32,
  /** 手机外放捂住窗口 1.9 秒 */
  speakerMuteWindowSec: 1.9,
  /** 门缝访客应答窗口 5.2 秒 */
  visitorAnswerWindowSec: 5.2,
- /** 每类访客 3 组话术（Batch 2 落地题库） */
+ /** 每类访客 3 组话术（修复原型痛点③） */
  dialogueSetsPerVisitor: 3,
- /** 自带抽纸化解危机额外奖励（受倍率加成） */
+ /** 自带抽纸化解危机额外奖励（rawEventBonus，受倍率加成） */
  tissueBonus: 5,
+ /** 无抽纸将就旧小票的原始收益扣减 */
+ noTissuePenalty: 3,
  /** 腿麻基础充满时长（秒，原型 ~47s 基准） */
  numbFullSec: 47,
+ /** 首个访客到来前静默期（秒） */
+ firstVisitorDelaySec: 4.4,
+ /** 访客间隔基础值（秒，IRng 在 [min,max] 抽取） */
+ visitorGapRange: [3.0, 5.6] as const,
+ /** 外放冷却基础值（秒，IRng 抽取） */
+ speakerGapRange: [3.4, 5.2] as const,
+ /** 没纸危机触发时点（秒，每趟至多一次，50% 概率） */
+ paperCrisisAtSec: 14,
+ paperCrisisChance: 0.5,
  /** 固定步长毫秒 */
  tickMs: 20,
 } as const;

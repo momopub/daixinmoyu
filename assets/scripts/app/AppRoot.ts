@@ -1,24 +1,36 @@
+/**
+ * AppRoot（Batch 2 最小适配）：驱动新版 StallSession（ILevelSession）+ StallView（IScreenView）。
+ * 本批仅保持"第 1 关可编译运行"的最小胶水：
+ * - GameProfile 承接账户与 8 步结算管线（Batch 1 已验收的经济大脑首次接线）；
+ * - FixedStepClock 驱动固定步长；Platform.bind 旧兼容包装（Batch 3 切 bindLifecycle）；
+ * - View 回调统一上抛，此处调用 domain 变更；音效沿用现有加载逻辑（Batch 3 换 AudioManager）。
+ * 工位/股市/刮卡 UI 属 Batch 3，本批不实现。
+ */
 import { _decorator, Component, AudioClip, AudioSource, Canvas, view, ResolutionPolicy, input, Input, EventTouch, Color, resources } from 'cc';
-import { StallSession, StallClock, GearState, PauseReason } from '../domain/StallLevel';
+import { StallSession } from '../domain/StallLevel';
+import type { StallSnapshot } from '../presentation/StallView';
+import { GameProfile, parseSaveEnvelope } from '../domain/GameProfile';
+import { FixedStepClock } from '../domain/Clock';
+import { defaultRng } from '../domain/Types';
+import type { PauseReason } from '../domain/Types';
+import type { LevelStartContext } from '../domain/LevelContract';
+import { STALL_PARAMS, SAVE_KEY } from '../domain/GameConfig';
 import { Platform } from '../platform/Platform';
-import { StallView, GEAR_ITEMS } from '../presentation/StallView';
-import { inside } from '../presentation/UiSpec';
+import { StallView } from '../presentation/StallView';
 
 const { ccclass } = _decorator;
 
 @ccclass('AppRoot')
 export class AppRoot extends Component {
  private platform = new Platform();
+ private profile = new GameProfile(defaultRng);
  private display!: StallView;
  private session!: StallSession;
- private clock!: StallClock;
+ private clock!: FixedStepClock;
+ private ctx!: LevelStartContext;
  private serial = 0;
- private round = 1;
- private totalMoney = 0;
- private gear: GearState = { earphone: false, tissue: false, stool: false, privacyFilm: false };
- private started = false;
  private dead = false;
- private seenEvent = 0;
+ private finalCash: number | null = null;
  private sounds: Record<string, AudioClip> = {};
  private audio!: AudioSource;
 
@@ -27,8 +39,12 @@ export class AppRoot extends Component {
   const camera = this.node.getComponent(Canvas)?.cameraComponent;
   if (camera) camera.clearColor = new Color('#EDE6DA');
   this.audio = this.node.addComponent(AudioSource);
+  // 读取存档（v1/损坏自动兜底，Batch 1 已验收）
+  this.profile = new GameProfile(defaultRng, parseSaveEnvelope(this.platform.loadStorage(SAVE_KEY)));
   this.platform.bind(reason => this.pause(reason), () => this.layout());
   input.on(Input.EventType.TOUCH_START, this.onStart, this);
+  input.on(Input.EventType.TOUCH_END, this.onEnd, this);
+  input.on(Input.EventType.TOUCH_CANCEL, this.onCancel, this);
   this.initGame();
  }
 
@@ -44,23 +60,68 @@ export class AppRoot extends Component {
    ),
   );
   if (this.dead) return;
-  this.display = new StallView(this.node);
+  this.display = new StallView(this.node, {
+   onBrowseToggle: () => this.session?.handleAction({ type: 'stall_toggle_browse' }),
+   onStretch: () => this.session?.handleAction({ type: 'stall_stretch' }),
+   onMute: () => this.session?.handleAction({ type: 'stall_mute' }),
+   onPaper: () => this.session?.handleAction({ type: 'stall_paper' }),
+   onAnswer: i => this.session?.handleAction({ type: 'stall_answer', optionIndex: i }),
+   onLeave: () => this.session?.handleAction({ type: 'leave' }),
+   onStart: () => {
+    this.session.resume('menu');
+    this.display.clearModal();
+    this.play('paper');
+   },
+   onBuy: itemId => {
+    if (this.profile.buyItem(itemId)) {
+     this.play('clean');
+     this.save();
+     this.refreshResultModal();
+    }
+   },
+   onNext: () => {
+    this.play('paper');
+    this.newSession(true);
+   },
+  });
   this.newSession(false);
   this.layout();
  }
 
  private newSession(autoStart: boolean): void {
   this.session?.dispose();
-  this.session = new StallSession('stall-' + (++this.serial), this.totalMoney, this.round, this.gear);
-  this.clock = new StallClock(this.session);
-  this.seenEvent = 0;
-  this.started = autoStart;
+  this.ctx = this.profile.buildLevelContext('stall', 'stall-' + (++this.serial));
+  this.session = new StallSession(this.ctx, defaultRng);
+  this.clock = new FixedStepClock(this.session, {
+   tickMs: STALL_PARAMS.tickMs,
+   onStall: () => this.pause('background'),
+  });
+  this.finalCash = null;
   if (!autoStart) {
    this.session.pause('menu');
    this.display.showEntry('entry-' + this.serial);
   } else {
    this.display.clearModal();
   }
+ }
+
+ private snapshot(): StallSnapshot {
+  return {
+   state: this.session.state,
+   ctx: { stageMultiplier: this.ctx.stageMultiplier, hotspotIncomeMultiplier: this.ctx.hotspotIncomeMultiplier },
+   totalMoney: this.profile.run.cash,
+   stage: this.profile.run.stage,
+   ownedItemIds: new Set(this.profile.run.ownedItemIds),
+   result: this.session.getResult(),
+   finalCash: this.finalCash,
+  };
+ }
+
+ private refreshResultModal(): void {
+  const r = this.session.getResult();
+  if (!r) return;
+  const gearKey = this.profile.run.ownedItemIds.join(',');
+  this.display.showResultAndShop(`res-${this.serial}-${this.profile.run.cash}-${gearKey}`, this.snapshot());
  }
 
  private pause(reason: PauseReason): void {
@@ -84,83 +145,43 @@ export class AppRoot extends Component {
   }
  }
 
+ private save(): void {
+  this.platform.saveStorage(SAVE_KEY, this.profile.serialize());
+ }
+
  update(dt: number): void {
   if (!this.display || !this.session) return;
   this.clock.frame(dt);
-  const s = this.session.state;
-  for (const ev of s.events) {
-   if (ev.id <= this.seenEvent) continue;
-   this.seenEvent = ev.id;
-   const map: Record<string, string> = {
-    paper: 'paper',
-    stretch: 'clean',
-    mute: 'clean',
-    pass: 'clean',
-    knock: 'foot',
-    speaker: 'failure',
-    'paper-empty': 'paper',
-    success: 'success',
-    failure: 'failure',
-   };
-   if (map[ev.type]) this.play(map[ev.type]);
+  // 反馈事件 → 音效/震动
+  for (const ev of this.session.drainFeedback()) {
+   if (ev.sfx) this.play(ev.sfx);
+   if (ev.haptic) this.platform.vibrateShort(ev.haptic);
   }
-  if (s.result) {
-   this.totalMoney = s.totalMoney;
-   const win = s.result.kind === 'success';
-   const gearKey = Object.values(this.gear).map(v => (v ? '1' : '0')).join('');
-   this.display.showResultAndShop(
-    `res-${this.serial}-${this.totalMoney}-${gearKey}`,
-    win,
-    s.result.reason,
-    this.totalMoney,
-    this.gear,
-   );
+  const result = this.session.getResult();
+  if (result && this.finalCash === null) {
+   // 唯一结算管线（Batch 1 已验收）：入账/怀疑度/阶段/热点/N+1/终局；
+   // finalCash 直接复用管线报告的 levelCash（内部同源 IncomeCalc），避免重复折算
+   const report = this.profile.settleLevelResult(result, this.ctx);
+   this.finalCash = report.levelCash;
+   this.save();
+   this.refreshResultModal();
   }
-  this.display.render(s);
+  this.display.render(this.snapshot());
  }
 
  private onStart(e: EventTouch): void {
   if (!this.display || !this.session) return;
-  const p = this.display.toPoint(e.getUILocation());
-  const modalBtn = this.display.modalButtons.find(b => inside(p.x, p.y, b));
-  if (modalBtn) {
-   this.play('paper');
-   if (modalBtn.id === 'start') {
-    this.started = true;
-    this.session.resume('menu');
-    this.display.clearModal();
-    return;
-   }
-   if (modalBtn.id === 'buy' && modalBtn.arg !== undefined) {
-    const item = GEAR_ITEMS[modalBtn.arg];
-    if (item && !this.gear[item.key] && this.totalMoney >= item.price) {
-     this.totalMoney = Math.round((this.totalMoney - item.price) * 100) / 100;
-     this.gear[item.key] = true;
-     this.session.state.totalMoney = this.totalMoney;
-     this.play('clean');
-    }
-    return;
-   }
-   if (modalBtn.id === 'next') {
-    if (this.session.state.result?.kind === 'success') this.round++;
-    this.newSession(true);
-    return;
-   }
-  }
+  this.display.onTouchStart(this.display.toPoint(e.getUILocation()));
+ }
 
-  const s = this.session.state;
-  if (!this.started || s.result || s.pauses.length) return;
+ private onEnd(e: EventTouch): void {
+  if (!this.display || !this.session) return;
+  this.display.onTouchEnd(this.display.toPoint(e.getUILocation()));
+ }
 
-  for (let i = this.display.hitZones.length - 1; i >= 0; i--) {
-   const z = this.display.hitZones[i];
-   if (!inside(p.x, p.y, z)) continue;
-   if (z.id === 'answer' && z.arg !== undefined) { this.session.answerVisitor(z.arg); return; }
-   if (z.id === 'mute') { this.session.muteSpeaker(); return; }
-   if (z.id === 'paper') { this.session.usePaper(); return; }
-   if (z.id === 'browse') { this.session.toggleBrowse(); return; }
-   if (z.id === 'stretch') { this.session.stretchLegs(); return; }
-   if (z.id === 'leave') { this.session.leaveSafely(); return; }
-  }
+ private onCancel(e: EventTouch): void {
+  if (!this.display || !this.session) return;
+  this.display.onTouchCancel(this.display.toPoint(e.getUILocation()));
  }
 
  onDestroy(): void {
@@ -169,6 +190,8 @@ export class AppRoot extends Component {
   this.platform.dispose();
   this.audio?.stop();
   input.off(Input.EventType.TOUCH_START, this.onStart, this);
+  input.off(Input.EventType.TOUCH_END, this.onEnd, this);
+  input.off(Input.EventType.TOUCH_CANCEL, this.onCancel, this);
   this.display?.dispose();
  }
 }
