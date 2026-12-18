@@ -3,10 +3,9 @@
  * 仅允许依赖 'cc' 与 domain/Types.ts（严禁反向依赖具体关卡如 StallLevel）。
  *
  * 本批修复：
- * - 新增 bindLifecycle(onHide, onShow, onResize)：onHide/blur 触发暂停，
+ * - bindLifecycle(onHide, onShow, onResize)：onHide/blur 触发暂停，
  *   onShow/focus 不再误调 pause()，由 AppRoot 决定弹恢复蒙层或直接恢复；
- * - 旧 bind(pause, layout) 保留为兼容包装（内部同样修掉 onShow/focus 误调 pause，
- *   仅做重排布局），Batch 3 迁移至 bindLifecycle 后删除；
+ * - 旧 bind(pause, layout) 兼容包装已随 Batch 3 迁移完成移除；
  * - 补齐 Storage（微信优先 wx.*StorageSync，Web 降级 localStorage，全容错）、
  *   vibrateShort（Web 静默降级）与 showRewardedAd 激励视频桩（默认关闭返回 false）；
  * - 保留并校验微信右上角胶囊 insets 避让。
@@ -64,18 +63,8 @@ export class Platform {
  }
 
  /**
-  * 旧接口兼容包装（Batch 3 移除）：修复原型 onShow/focus 误调 pause 导致切回前台卡死的 Bug。
-  * 回前台仅重排布局，不再追加暂停原因；既有 AppRoot.ts 无需改动即可编译运行。
-  * 回调参数收窄为 'background' | 'focus'（bindLifecycle 实际触发的值，也是新旧 PauseReason 共同子集），
-  * 保证旧 AppRoot.pause(旧 StallLevel.PauseReason) 在 strict 逆变检查下类型安全。
+  * 旧接口兼容包装已于 Batch 3 移除：AppRoot 已迁移至 bindLifecycle + PauseOverlay。
   */
- bind(pause: LifecycleCallbacks['onHide'], layout: () => void): void {
-  this.bindLifecycle(
-   reason => pause(reason),
-   () => layout(),
-   () => layout(),
-  );
- }
 
  /** 统一存档读取：微信优先 wx.getStorageSync，Web 降级 localStorage；异常返回 null 不抛出 */
  loadStorage(key: string): string | null {

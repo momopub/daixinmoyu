@@ -4,11 +4,11 @@
  * 所有用户操作通过构造函数注入回调上抛 AppRoot，View 不修改 domain 状态、不写死数值。
  * V2.1 痛点②：门缝只画鞋子视觉特征（颜色/形状），不再出现身份文字剧透。
  */
-import { Node, UITransform, Label, Graphics, Color, Vec3, Vec2 } from 'cc';
+import { Node, UITransform, Label, Graphics, Color, Vec3, Vec2, Sprite } from 'cc';
 import type { StallState } from '../domain/StallLevel';
 import type { LevelResult } from '../domain/LevelContract';
 import type { IScreenView, TouchPoint } from './ViewContract';
-import { Box, SafeInsets, safePlacement, inside } from './UiSpec';
+import { Box, SafeInsets, safePlacement, inside, uiSprite, applySpriteFrame, spriteReady } from './UiSpec';
 import { calcLevelIncome, VALID_TRIP_SECONDS } from '../domain/IncomeCalc';
 import { STALL_PARAMS, SHOP_ITEMS, SHOP_ITEM_MAP } from '../domain/GameConfig';
 
@@ -56,6 +56,10 @@ export class StallView implements IScreenView<StallSnapshot> {
  readonly root: Node;
  private bg: Graphics;
  private fx: Graphics;
+ private artNode: Node;
+ private doorSprite: Sprite;
+ private shoeSprite: Sprite;
+ private shoeShown: string | null = null;
  private labelsNode: Node;
  private modalNode: Node;
  private labels = new Map<string, Label>();
@@ -69,11 +73,18 @@ export class StallView implements IScreenView<StallSnapshot> {
   this.root = this.group(canvas, 'StallRoot');
   this.root.addComponent(UITransform).setContentSize(720, 1280);
   this.bg = this.group(this.root, 'Bg').addComponent(Graphics);
+  // 贴图层：bg 之上、fx 突发事件面板之下（弹窗/按钮/文案不被图片遮挡）
+  this.artNode = this.group(this.root, 'Art');
+  // 门板第一人称视角贴图（648×486 源图 → 648×486 等比，居中于门板区 298..818）
+  this.doorSprite = uiSprite(this.artNode, 'door-bg', 'stall_door_bg', { x: 36, y: 315, w: 648, h: 486 });
+  // 门缝鞋子贴图（按 v.shoe 切换；未加载/失败时隐藏，Graphics 色块鞋兜底）
+  this.shoeSprite = uiSprite(this.artNode, 'shoe', 'shoe_boss', { x: 282, y: 812, w: 156, h: 95 });
+  this.shoeSprite.node.active = false;
   this.fx = this.group(this.root, 'Fx').addComponent(Graphics);
   this.labelsNode = this.group(this.root, 'Labels');
   this.modalNode = this.group(this.root, 'Modal');
 
-  this.makeLabel('title', '带薪摸鱼 · 1号隔间', 36, 26, 400, 42, 30, '#23201E', true);
+  this.makeLabel('title', '带薪摸鱼 · 1号隔间', 36, 26, 400, 42, 24, '#23201E', true);
   this.makeLabel('total', '摸鱼金 ￥0.00', 440, 26, 244, 42, 24, '#6A625B', true, Label.HorizontalAlign.RIGHT);
   this.makeLabel('earned', '本趟已赚 ￥0.00', 36, 76, 648, 58, 42, '#227447', true);
   this.makeLabel('numb', '腿麻度 0%', 36, 144, 648, 28, 22, '#4A433D', true);
@@ -159,7 +170,7 @@ export class StallView implements IScreenView<StallSnapshot> {
   const durationSec = s.tick * (STALL_PARAMS.tickMs / 1000);
 
   this.rect(this.bg, { x: 20, y: 18, w: 680, h: 174 }, '#FFFDF9', '#D6C7B2', 18);
-  this.labels.get('title')!.string = durationSec >= VALID_TRIP_SECONDS ? '带薪摸鱼 · ✅ 有效趟次' : `带薪摸鱼 · 再撑 ${Math.max(0, VALID_TRIP_SECONDS - durationSec).toFixed(0)}s 结算行情`;
+  this.labels.get('title')!.string = durationSec >= VALID_TRIP_SECONDS ? '✅ 有效趟次' : `再撑 ${Math.max(0, VALID_TRIP_SECONDS - durationSec).toFixed(0)}s 结算行情`;
   this.labels.get('total')!.string = `摸鱼金 ￥${snap.totalMoney.toFixed(2)}`;
   this.labels.get('earned')!.string = `本趟已赚 ￥${preview.toFixed(2)}`;
   this.labels.get('numb')!.string = `腿麻度 ${Math.floor(s.numb)}%` + (s.numb >= 75 ? '（快麻透了！点活动脚踝）' : '');
@@ -180,29 +191,46 @@ export class StallView implements IScreenView<StallSnapshot> {
   // 门缝：只画鞋子视觉特征（V2.1 痛点②，无身份文字）
   this.rect(this.bg, { x: 36, y: 818, w: 648, h: 66 }, '#4B443E', '#2D2824', 8);
   if (!s.visitor) {
+   this.shoeSprite.node.active = false;
+   this.shoeShown = null;
    this.dyn('门缝下暂时没人… 安稳摸鱼中', 60, 824, 600, 54, 20, '#9E9388', false, Label.HorizontalAlign.CENTER);
   } else {
    const v = s.visitor;
-   if (v.shoe === 'boss') {
-    // 黑亮皮鞋：深色 + 白色高光条
-    this.rect(this.fx, { x: 260, y: 828, w: 84, h: 44 }, '#1E1B18', '#000000', 10);
-    this.rect(this.fx, { x: 372, y: 828, w: 84, h: 44 }, '#1E1B18', '#000000', 10);
-    this.rect(this.fx, { x: 276, y: 834, w: 28, h: 8 }, '#8A857E', undefined, 4);
-    this.rect(this.fx, { x: 388, y: 834, w: 28, h: 8 }, '#8A857E', undefined, 4);
-   } else if (v.shoe === 'colleague') {
-    // 蓝色运动鞋：圆头 + 白鞋底
-    this.rect(this.fx, { x: 256, y: 826, w: 92, h: 40 }, '#3B78B8', '#285280', 18);
-    this.rect(this.fx, { x: 368, y: 826, w: 92, h: 40 }, '#3B78B8', '#285280', 18);
-    this.rect(this.fx, { x: 256, y: 862, w: 92, h: 10 }, '#F2EFE9', undefined, 5);
-    this.rect(this.fx, { x: 368, y: 862, w: 92, h: 10 }, '#F2EFE9', undefined, 5);
-   } else {
-    // 粉色塑料拖鞋：扁平 + 露趾缺口
-    this.rect(this.fx, { x: 262, y: 836, w: 80, h: 28 }, '#E28A9E', '#B45E74', 12);
-    this.rect(this.fx, { x: 374, y: 836, w: 80, h: 28 }, '#E28A9E', '#B45E74', 12);
-    this.rect(this.fx, { x: 282, y: 830, w: 40, h: 12 }, '#F5CBA0', undefined, 6);
-    this.rect(this.fx, { x: 394, y: 830, w: 40, h: 12 }, '#F5CBA0', undefined, 6);
+   // 贴图鞋（320×194 等比 → 220 宽，跨门缝上下沿）；加载成功才隐藏色块兜底
+   const shoeRes = v.shoe === 'boss' ? 'shoe_boss' : v.shoe === 'colleague' ? 'shoe_colleague' : 'shoe_cleaner';
+   // 源图 320×194 / 320×184 等比 → 156 宽（鞋底 907 < 底部按钮 910；鞋顶 812 不压提示文字 766..798）
+   const shoeH = v.shoe === 'colleague' ? 90 : 95;
+   if (this.shoeShown !== shoeRes) {
+    this.shoeShown = shoeRes;
+    this.shoeSprite.node.active = false;
+    const t = this.shoeSprite.node.getComponent(UITransform)!;
+    t.setContentSize(156, shoeH);
+    this.shoeSprite.node.setPosition(282, v.shoe === 'colleague' ? -817 : -812);
+    applySpriteFrame(this.shoeSprite, shoeRes, sf => {
+     if (sf && this.shoeShown === shoeRes) this.shoeSprite.node.active = true;
+    });
    }
-   this.dyn('❗ 门外有人，看鞋判断，选对应答！', 60, 774, 600, 40, 22, '#B5261A', true, Label.HorizontalAlign.CENTER);
+   const useArt = this.shoeSprite.node.active && spriteReady(shoeRes);
+   if (!useArt) {
+    // Graphics 色块鞋兜底（贴图未加载/失败时）
+    if (v.shoe === 'boss') {
+     this.rect(this.fx, { x: 260, y: 828, w: 84, h: 44 }, '#1E1B18', '#000000', 10);
+     this.rect(this.fx, { x: 372, y: 828, w: 84, h: 44 }, '#1E1B18', '#000000', 10);
+     this.rect(this.fx, { x: 276, y: 834, w: 28, h: 8 }, '#8A857E', undefined, 4);
+     this.rect(this.fx, { x: 388, y: 834, w: 28, h: 8 }, '#8A857E', undefined, 4);
+    } else if (v.shoe === 'colleague') {
+     this.rect(this.fx, { x: 256, y: 826, w: 92, h: 40 }, '#3B78B8', '#285280', 18);
+     this.rect(this.fx, { x: 368, y: 826, w: 92, h: 40 }, '#3B78B8', '#285280', 18);
+     this.rect(this.fx, { x: 256, y: 862, w: 92, h: 10 }, '#F2EFE9', undefined, 5);
+     this.rect(this.fx, { x: 368, y: 862, w: 92, h: 10 }, '#F2EFE9', undefined, 5);
+    } else {
+     this.rect(this.fx, { x: 262, y: 836, w: 80, h: 28 }, '#E28A9E', '#B45E74', 12);
+     this.rect(this.fx, { x: 374, y: 836, w: 80, h: 28 }, '#E28A9E', '#B45E74', 12);
+     this.rect(this.fx, { x: 282, y: 830, w: 40, h: 12 }, '#F5CBA0', undefined, 6);
+     this.rect(this.fx, { x: 394, y: 830, w: 40, h: 12 }, '#F5CBA0', undefined, 6);
+    }
+   }
+   this.dyn('❗ 门外有人，看鞋判断，选对应答！', 60, 766, 600, 32, 20, '#B5261A', true, Label.HorizontalAlign.CENTER);
   }
 
   // 突发事件面板
