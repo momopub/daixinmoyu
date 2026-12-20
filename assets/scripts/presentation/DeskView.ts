@@ -1,20 +1,27 @@
 /**
- * DeskView（Batch 3）：工位主界面。
- * 开场 3 条通知 → 顶部状态栏（避让微信胶囊）→ 黄色便签 4 阶段 → 3 关入口与 🔥 热点高亮
- * → 底部商店/刮卡 + 电脑角落股市迷你窗 + 新模块一次性 Spotlight 气泡。
- * 互斥子弹窗：none | shop | stock | scratch | stage_upgrade | boss_choice（由 snapshot.modal 驱动）。
- * 纯视图：全部操作经回调上抛 AppRoot；数值/文案全部来自 GameConfig，零硬编码业务数值。
+ * DeskView（V2.2 第 1 批）：严格对齐「现代都市轻写实第一人称工位 + 精致现代轻立体 UI」设计稿。
+ * - 9:16 满屏第一人称工位纯底图（desk_bg.jpg）；
+ * - 顶部单行三段式整合状态栏（摸鱼金 / 老板头像+怀疑度 / 阶段目标+礼盒）；
+ * - 显示器屏内右侧 2 张动态轻立体悬浮卡（通讯/炒股入口 + 考勤扣款/本趟动态）+ 右下角倾斜黄色便利贴；
+ * - 键盘下方木桌留白区：阶段 1 居中单一大按钮（去 1 号隔间摸鱼），阶段 2/3 动态呈现已解锁关卡与 🔥 1.5x 热点；
+ * - 底部左右分置：深炭灰「摸鱼商店」（可买亮红点）+ 票券造型「好运刮卡 ×1」；
+ * - 全弹窗弹性进场（UiAnim.popModal）、全按钮按压下沉回弹、商店与股市全面减字。
  */
-import { Node, Label, Graphics, Vec2, Sprite } from 'cc';
+import { Node, Label, Graphics, Vec2, Sprite, Color } from 'cc';
 import type { IScreenView, TouchPoint } from './ViewContract';
 import type { SafeInsets, Box } from './UiSpec';
-import { inside, safePlacement, uiGroup, uiLabel, uiRect, uiProgressBar, uiDim, uiToLogic, uiSprite, spriteReady, LabelPool, DESIGN_W, DESIGN_H } from './UiSpec';
+import {
+ inside, safePlacement, uiGroup, uiLabel, uiRect, uiCard, uiButton3D, uiTicketButton,
+ uiProgressBar, uiDim, uiToLogic, uiSprite, spriteReady, LabelPool,
+ DESIGN_W, DESIGN_H, UI_COLORS,
+} from './UiSpec';
+import { animateCounter, popModal } from './UiAnim';
 import type { PlayableLevelId, StageId, StockId } from '../domain/Types';
 import type { RunProfileData, MetaProfileData, SettlementReport } from '../domain/GameProfile';
 import {
  STAGE_CONFIG, LEVEL_UNLOCKS, SHOP_ITEMS, SCRATCH_PRIZES, SCRATCH_CARD_PRICE,
- STOCKS, STOCK_BET_RATIOS, INTRO_NOTIFICATIONS, STAGE4_INTEL_TEXT,
- FINAL_ASSET_THRESHOLD, REDEEMED_LIFE_YUAN_PER_HOUR, HOTSPOT_INCOME_MULTIPLIER, COFFEE_SUSPICION_RELIEF,
+ STOCKS, STOCK_BET_RATIOS, INTRO_NOTIFICATIONS,
+ FINAL_ASSET_THRESHOLD, HOTSPOT_INCOME_MULTIPLIER, COFFEE_SUSPICION_RELIEF,
 } from '../domain/GameConfig';
 
 export type DeskModal = 'none' | 'shop' | 'stock' | 'scratch' | 'stage_upgrade' | 'boss_choice';
@@ -25,19 +32,12 @@ export interface DeskSnapshot {
  totalAssets: number;
  cumulativeEarned: number;
  modal: DeskModal;
- /** 最近一次结算报告（结算 toast 展示） */
  lastReport: SettlementReport | null;
- /** 刮卡开奖结果（弹窗内展示） */
  scratchResult: { label: string; amount: number; net: number } | null;
- /** 股市上次结算反馈文案 */
  stockFeedback: string | null;
- /** 开场通知进度（0~3；introSeen 后忽略） */
  introStep: number;
- /** 已解锁关卡 */
  unlockedLevels: readonly PlayableLevelId[];
- /** 开发中关卡（第 2~3 关逻辑 Batch 4/5 落地前标记） */
  devLevels: readonly PlayableLevelId[];
- /** 调试面板是否可见（仅开发模式） */
  debugVisible: boolean;
  debugOpen: boolean;
 }
@@ -53,6 +53,7 @@ export interface DeskViewCallbacks {
  onScratch(): void;
  onDismissSpotlight(): void;
  onFinalChoice(choice: 'acquire' | 'resign'): void;
+ onSecretDebugTap(): void;
  onDebugAddCash(): void;
  onDebugNextStage(): void;
  onDebugToggle(): void;
@@ -60,66 +61,66 @@ export interface DeskViewCallbacks {
 
 interface HitZone extends Box { id: string; arg?: string | number; }
 
-const LEVEL_ORDER: readonly PlayableLevelId[] = ['stall', 'game_work', 'coffee'];
+const STAGE_NOTE_SHORT: Record<StageId, string> = {
+ 1: '先摸回\n￥200！',
+ 2: '摸生活费\n￥3,000！',
+ 3: '裸辞底气\n￥3万！',
+ 4: '抄底控股\n￥100万！',
+};
 
-/** 已赎回人生文案：￥30/小时统一口径 */
-function redeemedLifeText(cumulative: number): string {
- const hours = cumulative / REDEEMED_LIFE_YUAN_PER_HOUR;
- return hours >= 1 ? `${hours.toFixed(1)} 小时` : `${Math.floor(hours * 60)} 分钟`;
+function fmtCompactMoney(v: number): string {
+ if (v >= 10000) return `￥${(v / 10000).toFixed(v >= 100000 ? 0 : 1)}万`;
+ return `￥${Math.floor(v).toLocaleString()}`;
 }
 
-/** 阶段进度条标题与分子分母 */
-function stageProgress(run: RunProfileData, totalAssets: number, cumulative: number): { title: string; cur: number; target: number } {
+function stageProgress(run: RunProfileData, totalAssets: number, cumulative: number): { cur: number; target: number } {
  const cfg = STAGE_CONFIG[run.stage];
- const names: Record<StageId, string> = { 1: '摸回扣款', 2: '摸出生活费', 3: '攒够裸辞底气', 4: '抄底福报科技' };
- if (run.stage === 4) return { title: names[4], cur: totalAssets, target: FINAL_ASSET_THRESHOLD };
- return { title: names[run.stage], cur: cumulative, target: cfg.nextThreshold };
+ if (run.stage === 4) return { cur: totalAssets, target: FINAL_ASSET_THRESHOLD };
+ return { cur: cumulative, target: cfg.nextThreshold };
 }
 
 export class DeskView implements IScreenView<DeskSnapshot> {
  readonly root: Node;
  private bg: Graphics;
- private fx: Graphics;
- private artNode: Node;
+ private bgArtNode: Node;
  private deskSprite: Sprite;
+ private uiG: Graphics;
+ private fgArtNode: Node;
  private bossSprite: Sprite;
+ private fx: Graphics;
  private labelsNode: Node;
  private modalNode: Node;
+ private modalContent: Node | null = null;
  private pool: LabelPool;
  private modalPool: LabelPool;
- private staticLabels = new Map<string, Label>();
  private zones: HitZone[] = [];
  private modalZones: HitZone[] = [];
  private modalKey = '';
  private pending: HitZone | null = null;
+ private pressedKey: string | null = null;
+
+ // 余额滚动插值状态
+ private displayCash = -1;
+ private lastTickMs = 0;
 
  constructor(canvas: Node, private readonly cb: DeskViewCallbacks) {
   this.root = uiGroup(canvas, 'DeskRoot');
-  this.bg = uiGroup(this.root, 'Bg').addComponent(Graphics);
-  // 贴图层：bg 之上、fx 之下（迷你窗/文案/按钮不被图片遮挡）
-  this.artNode = uiGroup(this.root, 'Art');
-  // 工位主角与办公桌贴图（720×540 源图 → 360×270 等比，置于桌面区上部）
-  this.deskSprite = uiSprite(this.artNode, 'desk-bg', 'desk_bg', { x: 20, y: 236, w: 360, h: 270 });
-  // 老板怀疑度小头像（256×258 源图 → 48×48 等比），置于怀疑度文字左侧，不遮挡进度条
-  this.bossSprite = uiSprite(this.artNode, 'boss-avatar', 'boss_avatar', { x: 36, y: 100, w: 48, h: 48 });
+  this.bg = uiGroup(this.root, 'BgFallback').addComponent(Graphics);
+  // 全屏工位纯底图（9:16 铺满 720×1280，置于所有 UI 之下）
+  this.bgArtNode = uiGroup(this.root, 'BgArt');
+  this.deskSprite = uiSprite(this.bgArtNode, 'desk-bg', 'desk_bg', { x: 0, y: 0, w: DESIGN_W, h: DESIGN_H });
+  // 主界面 UI 卡片层
+  this.uiG = uiGroup(this.root, 'UiCards').addComponent(Graphics);
+  // 前景头像贴图层（置于顶栏卡片之上）
+  this.fgArtNode = uiGroup(this.root, 'FgArt');
+  this.bossSprite = uiSprite(this.fgArtNode, 'boss-avatar', 'boss_avatar', { x: 230, y: 34, w: 68, h: 68 });
+  // 特效与角标层
   this.fx = uiGroup(this.root, 'Fx').addComponent(Graphics);
   this.labelsNode = uiGroup(this.root, 'Labels');
   this.modalNode = uiGroup(this.root, 'Modal');
   this.pool = new LabelPool(this.labelsNode);
   this.modalPool = new LabelPool(this.modalNode);
   this.modalNode.active = false;
-
-  const L = (id: string, y: number, size: number, color: string, bold = false, align = Label.HorizontalAlign.LEFT, x = 36, w = 648, h = 40) => {
-   this.staticLabels.set(id, uiLabel(this.labelsNode, id, '', { x, y, w, h, size, color, bold, align }));
-  };
-  L('cash', 24, 40, '#227447', true);
-  L('assets', 74, 22, '#6A625B');
-  L('suspicion', 108, 24, '#B5261A', true, Label.HorizontalAlign.LEFT, 92, 592, 40);
-  L('stageTitle', 148, 22, '#4A433D', true);
-  L('toast', 1150, 22, '#3B342E', false, Label.HorizontalAlign.CENTER, 20, 680, 60);
-  // 便签文案：小字号窄版，置于黄色便签内
-  this.staticLabels.set('note', uiLabel(this.labelsNode, 'note', '', { x: 416, y: 252, w: 256, h: 120, size: 20, color: '#5C4A1E', bold: true }));
-  this.staticLabels.get('note')!.lineHeight = 28;
  }
 
  layout(width: number, height: number, insets: SafeInsets): void {
@@ -128,130 +129,270 @@ export class DeskView implements IScreenView<DeskSnapshot> {
   this.root.setPosition(p.x, p.y);
  }
 
+ private isPressed(id: string, arg?: string | number): boolean {
+  return this.pressedKey === `${id}:${arg ?? ''}`;
+ }
+
+ /** 精绘绿钞票叠图标（1:1 复刻设计稿顶栏左段） */
+ private drawCashStackIcon(g: Graphics, x: number, y: number): void {
+  // 底层叠影与下张钞票
+  uiRect(g, { x: x + 4, y: y + 14, w: 36, h: 24 }, '#4E8F52', '#336638', 5, 1.5);
+  uiRect(g, { x: x, y: y + 6, w: 38, h: 26 }, '#7CC26E', '#3D7842', 6, 1.8);
+  // 钞票中间淡黄腰封与中心小圆徽
+  uiRect(g, { x: x + 13, y: y + 6, w: 12, h: 26 }, '#F5D87A', undefined, 2);
+  g.fillColor = new Color('#E8F5E3');
+  g.circle(x + 19, -(y + 19), 5);
+  g.fill();
+ }
+
+ /** 精绘橙红靶心图标（1:1 复刻设计稿顶栏右段） */
+ private drawTargetIcon(g: Graphics, cx: number, cy: number): void {
+  g.fillColor = new Color('#E85D2F');
+  g.circle(cx, -cy, 12);
+  g.fill();
+  g.fillColor = new Color('#FAF8F4');
+  g.circle(cx, -cy, 7.5);
+  g.fill();
+  g.fillColor = new Color('#E85D2F');
+  g.circle(cx, -cy, 3.8);
+  g.fill();
+  // 右上斜插小箭杆
+  g.lineWidth = 2.2;
+  g.strokeColor = new Color('#8C4A22');
+  g.moveTo(cx + 2, -(cy - 2));
+  g.lineTo(cx + 12, -(cy - 12));
+  g.stroke();
+ }
+
+ /** 精绘红金小礼盒图标（1:1 复刻设计稿顶栏最右） */
+ private drawGiftIcon(g: Graphics, x: number, y: number): void {
+  // 盒身
+  uiRect(g, { x: x + 2, y: y + 12, w: 28, h: 24 }, '#DF472C', '#A82D18', 5, 1.5);
+  // 盒盖
+  uiRect(g, { x: x, y: y + 6, w: 32, h: 9 }, '#EE5939', '#A82D18', 4, 1.5);
+  // 金黄竖丝带
+  uiRect(g, { x: x + 13, y: y + 6, w: 6, h: 30 }, '#F7C948', undefined, 1);
+  // 顶部双蝴蝶结小圆环
+  g.lineWidth = 2.4;
+  g.strokeColor = new Color('#F7C948');
+  g.circle(x + 12, -(y + 4), 4);
+  g.circle(x + 20, -(y + 4), 4);
+  g.stroke();
+ }
+
  render(snap: DeskSnapshot): void {
+  const now = Date.now();
+  const dt = this.lastTickMs > 0 ? Math.min(0.05, (now - this.lastTickMs) / 1000) : 0.016;
+  this.lastTickMs = now;
+
   this.bg.clear();
+  this.uiG.clear();
   this.fx.clear();
   this.pool.begin();
   this.zones = [];
   const run = snap.run;
 
-  /* ---- 开场 3 条通知（introSeen=false 时全屏接管） ---- */
+  if (this.displayCash < 0) this.displayCash = run.cash;
+  else this.displayCash = animateCounter(this.displayCash, run.cash, dt);
+
+  /* ---- 开场 3 条通知（第 2 批将升级为 3 秒盖章直进局） ---- */
   if (!run.introSeen) {
-   this.artNode.active = false;      // 开场页不显示工位贴图/头像
+   this.bgArtNode.active = true;
+   this.fgArtNode.active = false;
    this.renderIntro(snap);
    this.pool.end();
    return;
   }
-  this.artNode.active = true;
 
-  /* ---- 顶部状态栏（safePlacement 已整体避让胶囊） ---- */
-  uiRect(this.bg, { x: 20, y: 14, w: 680, h: 200 }, '#FFFDF9', '#D6C7B2', 18);
-  this.staticLabels.get('cash')!.string = `💰 摸鱼金 ￥${run.cash.toFixed(2)}`;
-  this.staticLabels.get('assets')!.string = `总资产 ￥${snap.totalAssets.toFixed(2)} · 已赎回人生 ${redeemedLifeText(snap.cumulativeEarned)}`;
-  this.staticLabels.get('suspicion')!.string = `👀 老板怀疑度 ${Math.floor(run.suspicion)}%`;
-  uiProgressBar(this.bg, { x: 380, y: 114, w: 300, h: 14 }, run.suspicion / 100, run.suspicion >= 70 ? '#D94336' : '#E59C3C');
+  this.bgArtNode.active = true;
+  this.fgArtNode.active = true;
+
+  // 兜底底色（贴图未就绪时显示暖奶油底）
+  if (!spriteReady('desk_bg')) {
+   uiRect(this.bg, { x: 0, y: 0, w: DESIGN_W, h: DESIGN_H }, UI_COLORS.bgWarm, undefined, 0);
+  }
+
+  /* ---- 1. 顶部单行三段式整合状态栏（1:1 复刻设计稿风格、配色与精绘矢量图标） ---- */
+  const topLeft: Box = { x: 20, y: 24, w: 200, h: 92 };
+  const topMid: Box = { x: 220, y: 18, w: 268, h: 104 };
+  const topRight: Box = { x: 488, y: 24, w: 212, h: 92 };
+
+  // 整体底层柔和投影 + 浅奶油白微透三段融合卡片（中段略突出）
+  uiCard(this.uiG, topLeft, '#FAF8F4F5', '#DED8CD', 18);
+  uiCard(this.uiG, topRight, '#FAF8F4F5', '#DED8CD', 18);
+  const danger = run.suspicion >= 70;
+  uiCard(this.uiG, topMid, '#FCFBF8FA', danger ? UI_COLORS.red : '#DED8CD', 20);
+
+  // 左段：精绘绿钞票叠图标 + 深炭黑粗体大字余额（连点 5 次触发隐藏调试）
+  this.drawCashStackIcon(this.uiG, 36, 48);
+  const cashStr = this.displayCash >= 10000
+   ? `￥${(this.displayCash / 10000).toFixed(1)}万`
+   : `￥${this.displayCash.toFixed(2)}`;
+  this.pool.dyn(cashStr, {
+   x: 84, y: 44, w: 132, h: 52,
+   size: cashStr.length > 8 ? 22 : 27, color: '#2B2622', bold: true,
+  });
+  this.zones.push({ ...topLeft, id: 'secretDebug' });
+
+  // 中段：老板头像（圆形贴合，高危微红警示）+ 「怀疑度 35%」 + 暖琥珀黄细圆角进度条
+  this.bossSprite.node.setPosition(234, -34);
+  this.bossSprite.color = danger ? new Color('#FFAEA4') : new Color('#FFFFFF');
+  if (danger) {
+   uiRect(this.uiG, { x: 231, y: 31, w: 74, h: 74 }, '#FFE5E0', UI_COLORS.red, 37, 2);
+   this.pool.dyn('💢', { x: 282, y: 22, w: 26, h: 26, size: 19, color: UI_COLORS.red });
+  }
+  this.pool.dyn(`怀疑度 ${Math.floor(run.suspicion)}%`, {
+   x: 314, y: 34, w: 164, h: 32, size: 22,
+   color: danger ? UI_COLORS.red : '#2B2622', bold: true,
+  });
+  uiProgressBar(
+   this.uiG,
+   { x: 314, y: 76, w: 156, h: 16 },
+   run.suspicion / 100,
+   danger ? UI_COLORS.red : '#E5A94C',
+   '#DCD6CC',
+  );
+
+  // 右段：精绘橙红靶心图标 + 「￥128 / ￥200」 + 墨绿进度条 + 精绘红金小礼盒
   const prog = stageProgress(run, snap.totalAssets, snap.cumulativeEarned);
-  this.staticLabels.get('stageTitle')!.string = `🎯 ${prog.title} ￥${Math.floor(prog.cur).toLocaleString()} / ￥${prog.target.toLocaleString()}`;
-  uiProgressBar(this.bg, { x: 36, y: 182, w: 648, h: 12 }, prog.cur / prog.target, '#3B78B8');
+  this.drawTargetIcon(this.uiG, 514, 52);
+  this.pool.dyn(`${fmtCompactMoney(prog.cur)} / ${fmtCompactMoney(prog.target)}`, {
+   x: 534, y: 36, w: 156, h: 32, size: 19, color: '#2B2622', bold: true,
+  });
+  uiProgressBar(this.uiG, { x: 504, y: 76, w: 146, h: 16 }, prog.cur / prog.target, '#45764C', '#DCD6CC');
+  this.drawGiftIcon(this.uiG, 656, 54);
 
-  /* ---- 黄色便签（阶段目标） ---- */
-  uiRect(this.bg, { x: 400, y: 236, w: 288, h: 150 }, '#F5D76E', '#C9A83C', 8);
-  this.staticLabels.get('note')!.string = STAGE_CONFIG[run.stage].noteText;
+  /* ---- 2. 显示器屏内右侧 2 张悬浮卡片（严格收进显示器屏幕可视区内 x:424..648） ---- */
+  const card1: Box = { x: 424, y: 440, w: 224, h: 90 };
+  const card2: Box = { x: 424, y: 544, w: 224, h: 90 };
 
-  /* ---- 工位桌面区（贴图底座 + 生活物件视觉成长） ---- */
-  uiRect(this.bg, { x: 20, y: 236, w: 360, h: 320 }, '#E5D8C5', '#B5A189', 16);
-  // desk_bg 贴图（360×270 等比）覆盖桌面区上部；加载失败时色块兜底自然透出
-  const deskArt = spriteReady('desk_bg');
-  this.deskSprite.node.active = deskArt;
-  if (!deskArt) {
-   this.pool.dyn('🖥 我的工位', { x: 40, y: 250, w: 320, h: 36, size: 24, color: '#574F49', bold: true });
-  }
-  // 电脑角落股市迷你窗（阶段 2 解锁）
   if (run.stage >= 2) {
-   const mini: Box = { x: 40, y: 300, w: 200, h: 100 };
-   uiRect(this.fx, mini, '#23201E', '#3B78B8', 8);
-   this.pool.dyn('📈 带薪炒股', { x: 52, y: 308, w: 176, h: 30, size: 20, color: '#7FD1A0', bold: true });
-   const betText = run.activeStockBet
-    ? `持仓 ￥${run.activeStockBet.principal.toFixed(0)}`
-    : '一键下注 →';
-   this.pool.dyn(betText, { x: 52, y: 344, w: 176, h: 44, size: 18, color: '#FFFDF9' });
-   this.zones.push({ ...mini, id: 'modal', arg: 'stock' });
+   // 阶段 2+：浮卡 1 升级为现代办公风「带薪炒股」快捷入口
+   const stockPressed = this.isPressed('modal', 'stock');
+   const dy = uiButton3D(this.uiG, card1, UI_COLORS.cardBg, '#CFC7BA', stockPressed, 18, UI_COLORS.cardStroke);
+   this.pool.dyn('📈', { x: card1.x + 14, y: card1.y + 20 + dy, w: 46, h: 48, size: 30, color: UI_COLORS.green, align: Label.HorizontalAlign.CENTER });
+   this.pool.dyn('带薪炒股', { x: card1.x + 64, y: card1.y + 14 + dy, w: 146, h: 32, size: 21, color: UI_COLORS.textPrimary, bold: true });
+   const stockSub = run.activeStockBet
+    ? `持仓 ￥${Math.floor(run.activeStockBet.principal)}`
+    : run.activeStockTip ? '📩 有内幕纸条！' : '点此看盘 →';
+   this.pool.dyn(stockSub, {
+    x: card1.x + 64, y: card1.y + 48 + dy, w: 148, h: 28, size: 16,
+    color: run.activeStockTip ? UI_COLORS.red : UI_COLORS.green, bold: true,
+   });
    if (run.activeStockTip) {
-    this.pool.dyn('📩 有内幕纸条！', { x: 40, y: 408, w: 200, h: 30, size: 18, color: '#B5261A', bold: true });
+    uiRect(this.fx, { x: card1.x + card1.w - 18, y: card1.y - 4 + dy, w: 20, h: 20 }, UI_COLORS.red, '#FFFFFF', 10, 2);
    }
+   this.zones.push({ ...card1, id: 'modal', arg: 'stock' });
+  } else {
+   // 阶段 1：严格按设计稿展示老周消息气泡
+   uiCard(this.uiG, card1, UI_COLORS.cardBg, UI_COLORS.cardStroke, 18);
+   uiRect(this.uiG, { x: card1.x + 14, y: card1.y + 20, w: 50, h: 50 }, '#EAE4DA', '#D2C9BC', 25, 2);
+   this.pool.dyn('👔', { x: card1.x + 14, y: card1.y + 22, w: 50, h: 46, size: 26, color: UI_COLORS.textPrimary, align: Label.HorizontalAlign.CENTER });
+   this.pool.dyn('老周：', { x: card1.x + 74, y: card1.y + 14, w: 136, h: 30, size: 19, color: UI_COLORS.textPrimary, bold: true });
+   this.pool.dyn('报表发我一下', { x: card1.x + 74, y: card1.y + 46, w: 140, h: 30, size: 17, color: UI_COLORS.textSecondary });
   }
-  // 3 件生活疗愈物件（Batch 6 完善视觉；贴图模式下横排于图片下方留白带）
-  const owned = new Set(run.ownedItemIds);
-  const decoY = deskArt ? 514 : 430;
-  const decoH = deskArt ? 30 : 32;
-  const decoSize = deskArt ? 16 : 20;
-  let decoX = 40;
-  const deco = (text: string, color: string) => {
-   this.pool.dyn(text, { x: decoX, y: deskArt ? decoY : decoY + (decoX - 40) / 112 * 36, w: deskArt ? 110 : 220, h: decoH, size: decoSize, color });
-   decoX += 112;
-  };
-  if (owned.has('succulent')) deco('🌵 小多肉', '#227447');
-  if (owned.has('cat_food')) deco('🐈 小猫', '#9C4D00');
-  if (owned.has('parents_checkup')) deco('🖼 体检卡', '#6A625B');
 
-  /* ---- 3 关入口（热点 🔥 1.5x 高亮；开发中标记） ---- */
-  LEVEL_ORDER.forEach((lvl, i) => {
-   const info = LEVEL_UNLOCKS[lvl];
-   const unlocked = snap.unlockedLevels.includes(lvl);
-   const dev = snap.devLevels.includes(lvl);
-   const hot = run.hotspotLevel === lvl;
-   const b: Box = { x: 20, y: 580 + i * 150, w: 680, h: 130 };
-   const fill = !unlocked ? '#D8D2C8' : hot ? '#FFE9C7' : '#FFFDF9';
-   const stroke = hot ? '#E59C3C' : '#C4AD91';
-   uiRect(this.bg, b, fill, stroke, 18);
-   const title = `${info.icon} ${info.name}` + (hot ? `  🔥 黄金档 ${HOTSPOT_INCOME_MULTIPLIER}x` : '');
-   this.pool.dyn(title, { x: 44, y: 596 + i * 150, w: 500, h: 48, size: 30, color: unlocked ? '#23201E' : '#999086', bold: true });
-   const sub = !unlocked ? `阶段 ${info.stage} 解锁` : dev ? '🚧 开发中（敬请期待）' : hot ? `本趟收益 ×${HOTSPOT_INCOME_MULTIPLIER} · 老板巡逻更少` : '点击即玩';
-   this.pool.dyn(sub, { x: 44, y: 650 + i * 150, w: 500, h: 40, size: 22, color: hot ? '#9C4D00' : '#6A625B' });
-   if (unlocked && !dev) this.zones.push({ ...b, id: 'level', arg: lvl });
+  // 浮卡 2：未结算前展示「考勤扣款 -￥200」，回工位后展示本趟结算短卡
+  uiCard(this.uiG, card2, UI_COLORS.cardBg, UI_COLORS.cardStroke, 18);
+  if (!snap.lastReport) {
+   uiRect(this.uiG, { x: card2.x + 16, y: card2.y + 22, w: 46, h: 46 }, '#EE653B', undefined, 23);
+   this.pool.dyn('!', { x: card2.x + 16, y: card2.y + 20, w: 46, h: 48, size: 30, color: '#FFFFFF', bold: true, align: Label.HorizontalAlign.CENTER });
+   this.pool.dyn('考勤扣款', { x: card2.x + 74, y: card2.y + 14, w: 136, h: 30, size: 19, color: UI_COLORS.textPrimary, bold: true });
+   this.pool.dyn('-￥200', { x: card2.x + 74, y: card2.y + 46, w: 136, h: 32, size: 23, color: '#E8523F', bold: true });
+  } else {
+   const r = snap.lastReport;
+   const badgeColor = r.nPlusOneTriggered ? UI_COLORS.red : UI_COLORS.green;
+   uiRect(this.uiG, { x: card2.x + 16, y: card2.y + 22, w: 46, h: 46 }, badgeColor, undefined, 23);
+   this.pool.dyn(r.nPlusOneTriggered ? '!' : '✓', { x: card2.x + 16, y: card2.y + 20, w: 46, h: 48, size: 28, color: '#FFFFFF', bold: true, align: Label.HorizontalAlign.CENTER });
+   this.pool.dyn(r.nPlusOneTriggered ? 'N+1 结算' : '本趟入账', { x: card2.x + 74, y: card2.y + 14, w: 136, h: 30, size: 18, color: UI_COLORS.textSecondary, bold: true });
+   const cashDelta = `+￥${(r.levelCash + r.dividend).toFixed(2)}`;
+   this.pool.dyn(cashDelta, { x: card2.x + 74, y: card2.y + 46, w: 140, h: 32, size: 21, color: badgeColor, bold: true });
+  }
+
+  /* ---- 3. 显示器底部边框正中央浅黄便利贴（极简短目标） ---- */
+  const noteBox: Box = { x: 296, y: 744, w: 128, h: 78 };
+  uiRect(this.uiG, { x: noteBox.x + 2, y: noteBox.y + 5, w: noteBox.w, h: noteBox.h }, '#3A312A2A', undefined, 6);
+  uiRect(this.uiG, noteBox, UI_COLORS.noteBg, UI_COLORS.noteStroke, 6, 1.5);
+  this.pool.dyn(STAGE_NOTE_SHORT[run.stage], {
+   x: noteBox.x + 6, y: noteBox.y + 6, w: noteBox.w - 12, h: noteBox.h - 12,
+   size: 19, color: '#3E3316', bold: true, align: Label.HorizontalAlign.CENTER,
   });
 
-  /* ---- 底部功能栏 ---- */
-  const shopBtn: Box = { x: 20, y: 1046, w: 332, h: 92 };
-  const scratchBtn: Box = { x: 368, y: 1046, w: 332, h: 92 };
-  uiRect(this.bg, shopBtn, '#3B78B8', '#285280', 18);
-  this.pool.dyn('🛒 摸鱼商店', { x: shopBtn.x, y: shopBtn.y, w: shopBtn.w, h: shopBtn.h, size: 28, color: '#FFFFFF', bold: true, align: Label.HorizontalAlign.CENTER });
+  /* ---- 4. 已购生活疗愈小徽章（桌面左下留白处，不遮挡显示器与键盘） ---- */
+  const owned = new Set(run.ownedItemIds);
+  const lifeBadges: { icon: string; label: string }[] = [];
+  if (owned.has('succulent')) lifeBadges.push({ icon: '🪴', label: '多肉' });
+  if (owned.has('cat_food')) lifeBadges.push({ icon: '🐈', label: '小猫' });
+  if (owned.has('parents_checkup')) lifeBadges.push({ icon: '🩺', label: '体检卡' });
+  lifeBadges.forEach((b, idx) => {
+   const pill: Box = { x: 24 + idx * 102, y: 800, w: 94, h: 34 };
+   uiCard(this.uiG, pill, '#FAF8F4E6', UI_COLORS.cardStroke, 17);
+   this.pool.dyn(`${b.icon} ${b.label}`, { x: pill.x, y: pill.y + 2, w: pill.w, h: pill.h - 4, size: 15, color: UI_COLORS.textPrimary, bold: true, align: Label.HorizontalAlign.CENTER });
+  });
+
+  /* ---- 5. 键盘下方主行动区（严格按设计稿留白位置 y=1052） ---- */
+  this.renderActionArea(snap);
+
+  /* ---- 6. 底部左右分置功能栏（深色摸鱼商店 + 票券好运刮卡） ---- */
+  const shopBtn: Box = { x: 28, y: 1178, w: 224, h: 74 };
+  const shopPressed = this.isPressed('modal', 'shop');
+  const shopDy = uiButton3D(this.uiG, shopBtn, UI_COLORS.darkBtn, UI_COLORS.darkBtnShadow, shopPressed, 18);
+  this.pool.dyn('🛒 摸鱼商店', {
+   x: shopBtn.x, y: shopBtn.y + shopDy, w: shopBtn.w, h: shopBtn.h,
+   size: 25, color: '#FAF8F4', bold: true, align: Label.HorizontalAlign.CENTER,
+  });
   this.zones.push({ ...shopBtn, id: 'modal', arg: 'shop' });
+
+  // 商店可买新装备红点提醒
+  const hasAffordableItem = SHOP_ITEMS.some(
+   item => item.unlockStage <= run.stage && !owned.has(item.id) && run.cash >= item.price,
+  );
+  if (hasAffordableItem) {
+   uiRect(this.fx, { x: shopBtn.x + shopBtn.w - 18, y: shopBtn.y - 8 + shopDy, w: 24, h: 24 }, '#EE5B3B', '#FFFFFF', 12, 2);
+  }
+
+  const scratchBtn: Box = { x: 432, y: 1178, w: 260, h: 74 };
   const hasCard = run.scratchCardsAvailable > 0;
-  uiRect(this.bg, scratchBtn, hasCard ? '#E59C3C' : '#A79B8D', '#AF7B34', 18);
-  this.pool.dyn(hasCard ? '🎟️ 好运刮卡 ×1' : '🎟️ 好运刮卡（摸鱼补货）', { x: scratchBtn.x, y: scratchBtn.y, w: scratchBtn.w, h: scratchBtn.h, size: 24, color: '#FFFFFF', bold: true, align: Label.HorizontalAlign.CENTER });
+  const scratchPressed = this.isPressed('modal', 'scratch');
+  const scratchDy = uiTicketButton(this.uiG, scratchBtn, hasCard, scratchPressed);
+  this.pool.dyn('🎟️ 好运刮卡', {
+   x: scratchBtn.x + 10, y: scratchBtn.y + scratchDy, w: Math.floor(scratchBtn.w * 0.72) - 10, h: scratchBtn.h,
+   size: 23, color: hasCard ? '#3B2B12' : '#736A5E', bold: true, align: Label.HorizontalAlign.CENTER,
+  });
+  const countX = scratchBtn.x + Math.floor(scratchBtn.w * 0.72);
+  this.pool.dyn(hasCard ? `×${run.scratchCardsAvailable}` : '空', {
+   x: countX, y: scratchBtn.y + scratchDy, w: scratchBtn.w - (countX - scratchBtn.x) - 6, h: scratchBtn.h,
+   size: 23, color: hasCard ? '#3B2B12' : '#8A8175', bold: true, align: Label.HorizontalAlign.CENTER,
+  });
   this.zones.push({ ...scratchBtn, id: 'modal', arg: 'scratch' });
 
-  /* ---- 结算 toast ---- */
-  this.staticLabels.get('toast')!.string = this.reportToast(snap.lastReport);
-
-  /* ---- Spotlight 一次性气泡 ---- */
+  /* ---- 7. Spotlight 一次性解锁提示气泡 ---- */
   if (run.pendingSpotlights.length > 0) {
    const tip = run.pendingSpotlights[0];
-   const bubble: Box = { x: 80, y: 960, w: 560, h: 70 };
-   uiRect(this.fx, bubble, '#23201E', '#E59C3C', 16);
-   this.pool.dyn(this.spotlightText(tip), { x: 96, y: 968, w: 460, h: 54, size: 22, color: '#FFFDF9' });
-   this.pool.dyn('✕', { x: 596, y: 968, w: 40, h: 54, size: 26, color: '#E59C3C', bold: true, align: Label.HorizontalAlign.CENTER });
+   const bubble: Box = { x: 44, y: 970, w: 632, h: 64 };
+   uiCard(this.fx, bubble, '#2E2B28F2', UI_COLORS.orange, 16);
+   this.pool.dyn(this.spotlightText(tip), { x: 64, y: 976, w: 540, h: 52, size: 20, color: '#FAF8F4', bold: true });
+   this.pool.dyn('✕', { x: 620, y: 976, w: 40, h: 52, size: 24, color: UI_COLORS.orange, bold: true, align: Label.HorizontalAlign.CENTER });
    this.zones.push({ ...bubble, id: 'spotlight' });
   }
 
-  /* ---- 终局二选一优先弹出 ---- */
+  /* ---- 8. 终局二选一优先弹出 ---- */
   const effectiveModal: DeskModal = run.pendingFinalChoice ? 'boss_choice' : snap.modal;
   this.renderModal(snap, effectiveModal);
 
-  /* ---- 调试面板（仅开发模式；置于桌面区与关卡入口间的留白带，不遮挡便签/入口） ---- */
+  /* ---- 9. 隐藏调试面板（默认完全隐藏，连点顶栏 5 次才出现） ---- */
   if (snap.debugVisible) {
-   const dbg: Box = { x: 620, y: 550, w: 80, h: 24 };
-   uiRect(this.fx, dbg, '#23201E', '#D94336', 6);
-   this.pool.dyn('🛠 DEV', { x: dbg.x, y: dbg.y, w: dbg.w, h: dbg.h, size: 14, color: '#D94336', bold: true, align: Label.HorizontalAlign.CENTER });
+   const dbg: Box = { x: 616, y: 126, w: 84, h: 30 };
+   uiRect(this.fx, dbg, '#23201E', UI_COLORS.red, 8, 1.5);
+   this.pool.dyn('🛠 DEV', { x: dbg.x, y: dbg.y, w: dbg.w, h: dbg.h, size: 14, color: UI_COLORS.red, bold: true, align: Label.HorizontalAlign.CENTER });
    this.zones.push({ ...dbg, id: 'debugToggle' });
    if (snap.debugOpen) {
-    const addBtn: Box = { x: 480, y: 550, w: 130, h: 24 };
-    const stageBtn: Box = { x: 340, y: 550, w: 130, h: 24 };
-    uiRect(this.fx, addBtn, '#227447', '#1C5E3A', 6);
-    this.pool.dyn('+10万', { x: addBtn.x, y: addBtn.y, w: addBtn.w, h: addBtn.h, size: 14, color: '#FFF', bold: true, align: Label.HorizontalAlign.CENTER });
-    uiRect(this.fx, stageBtn, '#3B78B8', '#285280', 6);
-    this.pool.dyn('升阶段', { x: stageBtn.x, y: stageBtn.y, w: stageBtn.w, h: stageBtn.h, size: 14, color: '#FFF', bold: true, align: Label.HorizontalAlign.CENTER });
+    const addBtn: Box = { x: 492, y: 126, w: 116, h: 30 };
+    const stageBtn: Box = { x: 368, y: 126, w: 116, h: 30 };
+    uiRect(this.fx, addBtn, UI_COLORS.green, undefined, 8);
+    this.pool.dyn('+10万', { x: addBtn.x, y: addBtn.y, w: addBtn.w, h: addBtn.h, size: 15, color: '#FFF', bold: true, align: Label.HorizontalAlign.CENTER });
+    uiRect(this.fx, stageBtn, UI_COLORS.blue, undefined, 8);
+    this.pool.dyn('升阶段', { x: stageBtn.x, y: stageBtn.y, w: stageBtn.w, h: stageBtn.h, size: 15, color: '#FFF', bold: true, align: Label.HorizontalAlign.CENTER });
     this.zones.push({ ...addBtn, id: 'debugCash' }, { ...stageBtn, id: 'debugStage' });
    }
   }
@@ -259,48 +400,97 @@ export class DeskView implements IScreenView<DeskSnapshot> {
   this.pool.end();
  }
 
- private reportToast(r: SettlementReport | null): string {
-  if (!r) return '点击关卡入口，开始带薪摸鱼！';
-  const parts = [`本趟 +￥${r.levelCash.toFixed(2)}`];
-  if (r.dividend > 0) parts.push(`分红 +￥${r.dividend.toFixed(0)}`);
-  if (r.stockRefunded) parts.push('股票本金已退回');
-  else if (r.stockNet !== 0) parts.push(`股市 ${r.stockNet > 0 ? '+' : ''}￥${r.stockNet.toFixed(2)}`);
-  if (r.nPlusOneTriggered) parts.push('⚠️ 被优化！N+1 结算');
-  if (r.newStage > 1 && r.finalChoiceTriggered) parts.push('🎉 终局已解锁！');
-  return parts.join(' · ');
+ /** 键盘下方木桌留白区：阶段 1 严格单一大按钮，阶段 2/3 紧凑呈现已解锁关卡 */
+ private renderActionArea(snap: DeskSnapshot): void {
+  const unlocked = snap.unlockedLevels;
+  const run = snap.run;
+
+  if (unlocked.length <= 1) {
+   const lvl: PlayableLevelId = 'stall';
+   const hot = run.hotspotLevel === lvl;
+   const mainBtn: Box = { x: 162, y: 1044, w: 396, h: 88 };
+   const pressed = this.isPressed('level', lvl);
+   const dy = uiButton3D(this.uiG, mainBtn, UI_COLORS.orange, UI_COLORS.orangeShadow, pressed, 22);
+   this.pool.dyn('🚽  去 1 号隔间摸鱼', {
+    x: mainBtn.x, y: mainBtn.y + dy, w: mainBtn.w, h: mainBtn.h,
+    size: 29, color: '#3B240B', bold: true, align: Label.HorizontalAlign.CENTER,
+   });
+   if (hot) {
+    const badge: Box = { x: mainBtn.x + mainBtn.w - 92, y: mainBtn.y - 16 + dy, w: 96, h: 30 };
+    uiRect(this.fx, badge, UI_COLORS.red, '#FFFFFF', 15, 2);
+    this.pool.dyn(`🔥 ${HOTSPOT_INCOME_MULTIPLIER}x`, { x: badge.x, y: badge.y, w: badge.w, h: badge.h, size: 16, color: '#FFFFFF', bold: true, align: Label.HorizontalAlign.CENTER });
+   }
+   this.zones.push({ ...mainBtn, id: 'level', arg: lvl });
+   return;
+  }
+
+  // 阶段 2 / 3：在同一木桌区域横排已解锁关卡（保持桌面清爽不堆锁死关）
+  const gap = 14;
+  const totalW = 664;
+  const btnW = Math.floor((totalW - gap * (unlocked.length - 1)) / unlocked.length);
+  const startX = Math.floor((DESIGN_W - totalW) / 2);
+
+  unlocked.forEach((lvl, idx) => {
+   const info = LEVEL_UNLOCKS[lvl];
+   const dev = snap.devLevels.includes(lvl);
+   const hot = run.hotspotLevel === lvl;
+   const b: Box = { x: startX + idx * (btnW + gap), y: 1044, w: btnW, h: 88 };
+   const pressed = !dev && this.isPressed('level', lvl);
+   const fill = dev ? '#DDD6CA' : hot ? UI_COLORS.orange : UI_COLORS.cardBg;
+   const shadow = dev ? '#B5ADA0' : hot ? UI_COLORS.orangeShadow : '#C7BEB0';
+   const dy = uiButton3D(this.uiG, b, fill, shadow, pressed, 20, dev ? '#C5BDB0' : undefined);
+
+   this.pool.dyn(`${info.icon} ${info.name}`, {
+    x: b.x + 8, y: b.y + 12 + dy, w: b.w - 16, h: 36,
+    size: unlocked.length === 2 ? 25 : 21,
+    color: dev ? '#7E756C' : '#2E2316', bold: true, align: Label.HorizontalAlign.CENTER,
+   });
+   const sub = dev ? '敬请期待' : hot ? `🔥 收益 ${HOTSPOT_INCOME_MULTIPLIER}x` : '点击出发';
+   this.pool.dyn(sub, {
+    x: b.x + 8, y: b.y + 50 + dy, w: b.w - 16, h: 28,
+    size: 16, color: dev ? '#8F867C' : hot ? '#9C2B1B' : UI_COLORS.textSecondary, bold: true, align: Label.HorizontalAlign.CENTER,
+   });
+   if (!dev) this.zones.push({ ...b, id: 'level', arg: lvl });
+  });
  }
 
  private spotlightText(id: string): string {
   const map: Record<string, string> = {
-   level_2: '🎮 新关卡解锁：工位电脑（带薪打游戏）！',
-   stock: '📈 新模块：《带薪炒股》迷你行情窗上线！',
-   contacts: '🤝 职场人脉上架商店：眼线预警 + 内幕纸条！',
-   level_3: '☕ 新关卡解锁：楼下街角（带薪买咖啡）！',
-   dividend: '💼 副业分红上架：每趟有效摸鱼自动到账！',
-   stage4_intel: STAGE4_INTEL_TEXT,
+   level_2: '🎮 解锁新关：工位打游戏',
+   stock: '📈 显示器右上解锁《带薪炒股》',
+   contacts: '🤝 商店上新：职场人脉',
+   level_3: '☕ 解锁新关：楼下买咖啡',
+   dividend: '💼 商店上新：副业自动分红',
+   stage4_intel: '🔥 终局开启：凑齐 100 万抄底公司！',
   };
-  return map[id] ?? '✨ 新内容解锁！';
+  return map[id] ?? '✨ 解锁新内容！';
  }
 
- /* ---- 开场：3 条极简通知逐条点击 ---- */
+ /* ---- 开场：轻立体通知卡（第 2 批将升级为 3 秒盖章直进局） ---- */
  private renderIntro(snap: DeskSnapshot): void {
-  uiRect(this.bg, { x: 0, y: 0, w: DESIGN_W, h: DESIGN_H }, '#2B2723', undefined, 0);
-  uiRect(this.bg, { x: 60, y: 300, w: 600, h: 560 }, '#E5D8C5', '#B5A189', 20);
-  uiRect(this.bg, { x: 90, y: 340, w: 540, h: 380 }, '#23201E', '#574F49', 12);
+  uiDim(this.uiG);
+  const card: Box = { x: 52, y: 360, w: 616, h: 430 };
+  uiCard(this.uiG, card, UI_COLORS.cardBg, UI_COLORS.cardStroke, 24);
   const step = Math.min(snap.introStep, INTRO_NOTIFICATIONS.length - 1);
-  this.pool.dyn('🖥 工位电脑', { x: 90, y: 250, w: 540, h: 40, size: 26, color: '#D6C7B2', bold: true, align: Label.HorizontalAlign.CENTER });
-  this.pool.dyn(INTRO_NOTIFICATIONS[step], { x: 116, y: 380, w: 488, h: 280, size: 26, color: '#7FD1A0' });
-  this.pool.dyn(`（${step + 1}/${INTRO_NOTIFICATIONS.length}）点击继续`, { x: 90, y: 760, w: 540, h: 60, size: 24, color: '#9C4D00', bold: true, align: Label.HorizontalAlign.CENTER });
+  this.pool.dyn('📱 工位消息', { x: 84, y: 392, w: 552, h: 44, size: 28, color: UI_COLORS.textPrimary, bold: true, align: Label.HorizontalAlign.CENTER });
+  uiRect(this.uiG, { x: 84, y: 454, w: 552, h: 196 }, '#F4EFE6', UI_COLORS.cardStroke, 16, 1.5);
+  this.pool.dyn(INTRO_NOTIFICATIONS[step], { x: 108, y: 472, w: 504, h: 160, size: 24, color: UI_COLORS.textPrimary });
+  const btn: Box = { x: 150, y: 678, w: 420, h: 80 };
+  const dy = uiButton3D(this.uiG, btn, UI_COLORS.orange, UI_COLORS.orangeShadow, this.isPressed('intro'), 20);
+  this.pool.dyn(step < INTRO_NOTIFICATIONS.length - 1 ? `继续 (${step + 1}/${INTRO_NOTIFICATIONS.length})` : '开始带薪摸鱼！', {
+   x: btn.x, y: btn.y + dy, w: btn.w, h: btn.h, size: 26, color: '#3B240B', bold: true, align: Label.HorizontalAlign.CENTER,
+  });
   this.zones.push({ x: 0, y: 0, w: DESIGN_W, h: DESIGN_H, id: 'intro' });
  }
 
- /* ---- 互斥子弹窗 ---- */
+ /* ---- 互斥子弹窗（统一现代轻立体风 + 弹性进场） ---- */
  private renderModal(snap: DeskSnapshot, modal: DeskModal): void {
   if (modal === 'none') {
    if (this.modalKey) {
     this.modalKey = '';
     this.modalNode.active = false;
     this.modalNode.removeAllChildren();
+    this.modalContent = null;
     this.modalZones = [];
    }
    return;
@@ -308,21 +498,32 @@ export class DeskView implements IScreenView<DeskSnapshot> {
   const run = snap.run;
   const key = `${modal}-${run.cash}-${run.ownedItemIds.length}-${run.scratchCardsAvailable}-${run.activeStockBet?.principal ?? 0}-${snap.scratchResult?.amount ?? ''}-${run.pendingFinalChoice}`;
   if (key === this.modalKey) return;
+  const isNewOpen = !this.modalKey || !this.modalKey.startsWith(`${modal}-`);
   this.modalKey = key;
   this.modalNode.active = true;
   this.modalNode.removeAllChildren();
   this.modalZones = [];
-  const g = uiGroup(this.modalNode, 'Panel').addComponent(Graphics);
-  this.modalPool = new LabelPool(this.modalNode);
-  this.modalPool.begin();
-  uiDim(g);
 
-  const close: Box = { x: 596, y: 96, w: 88, h: 64 };
-  const panel: Box = { x: 40, y: 88, w: 640, h: 1104 };
-  uiRect(g, panel, '#FFFDF9', '#C4AD91', 26);
-  uiRect(g, close, '#EFE6D8', '#C4AD91', 14);
-  this.modalPool.dyn('✕', { x: close.x, y: close.y, w: close.w, h: close.h, size: 30, color: '#574F49', bold: true, align: Label.HorizontalAlign.CENTER });
-  if (modal !== 'boss_choice') this.modalZones.push({ ...close, id: 'close' });
+  // 底层半透明遮罩（不参与缩放）
+  const dimG = uiGroup(this.modalNode, 'Dim').addComponent(Graphics);
+  uiDim(dimG);
+
+  // 弹窗内容容器（仅在新打开时触发弹性进场）
+  const content = uiGroup(this.modalNode, 'Content');
+  this.modalContent = content;
+  const g = uiGroup(content, 'Panel').addComponent(Graphics);
+  this.modalPool = new LabelPool(content);
+  this.modalPool.begin();
+
+  const panel: Box = { x: 36, y: 92, w: 648, h: 1096 };
+  uiCard(g, panel, UI_COLORS.cardBg, UI_COLORS.cardStroke, 26);
+
+  if (modal !== 'boss_choice') {
+   const close: Box = { x: 598, y: 112, w: 66, h: 56 };
+   uiButton3D(g, close, '#EFEAE0', '#D0C7B9', false, 14, UI_COLORS.cardStroke);
+   this.modalPool.dyn('✕', { x: close.x, y: close.y, w: close.w, h: close.h, size: 28, color: UI_COLORS.textSecondary, bold: true, align: Label.HorizontalAlign.CENTER });
+   this.modalZones.push({ ...close, id: 'close' });
+  }
 
   if (modal === 'shop') this.renderShop(g, snap);
   else if (modal === 'stock') this.renderStock(g, snap);
@@ -331,68 +532,97 @@ export class DeskView implements IScreenView<DeskSnapshot> {
   else if (modal === 'stage_upgrade') this.renderStageUpgrade(g, snap);
 
   this.modalPool.end();
+  if (isNewOpen) popModal(content, 360, -640);
  }
 
  private renderShop(g: Graphics, snap: DeskSnapshot): void {
   const run = snap.run;
-  this.modalPool.dyn('🛒 摸鱼商店', { x: 72, y: 108, w: 500, h: 56, size: 34, color: '#23201E', bold: true });
-  this.modalPool.dyn(`摸鱼金 ￥${run.cash.toFixed(2)}`, { x: 72, y: 168, w: 500, h: 36, size: 22, color: '#227447', bold: true });
+  this.modalPool.dyn('🛒 摸鱼商店', { x: 64, y: 114, w: 480, h: 48, size: 32, color: UI_COLORS.textPrimary, bold: true });
+  this.modalPool.dyn(`余额 ￥${run.cash.toFixed(2)}`, { x: 64, y: 166, w: 480, h: 32, size: 21, color: UI_COLORS.green, bold: true });
+
   const owned = new Set(run.ownedItemIds);
   const items = SHOP_ITEMS.filter(i => i.unlockStage <= run.stage);
-  // 2 列网格：最多 14 项 = 7 行 × 110px（y 210..980），咖啡行紧随其后，全部落在面板内
-  const colW = 292;
-  const rowH = 110;
-  const top = 210;
+  const colW = 296;
+  const rowH = 112;
+  const top = 212;
+
   items.forEach((item, i) => {
    const col = i % 2;
    const row = Math.floor(i / 2);
-   const b: Box = { x: 64 + col * (colW + 8), y: top + row * rowH, w: colW, h: rowH - 10 };
+   const b: Box = { x: 58 + col * (colW + 12), y: top + row * rowH, w: colW, h: rowH - 12 };
    const has = owned.has(item.id);
    const afford = run.cash >= item.price;
-   uiRect(g, b, has ? '#DDF0E4' : afford ? '#FFF5E0' : '#EFECE6', has ? '#5CA374' : afford ? '#E59C3C' : '#CCC4B8', 12);
-   this.modalPool.dyn(item.name, { x: b.x + 12, y: b.y + 6, w: colW - 24, h: 32, size: 19, color: '#23201E', bold: true });
-   this.modalPool.dyn(has ? '✅ 已配备' : `￥${item.price}`, { x: b.x + 12, y: b.y + 40, w: colW - 24, h: 28, size: 18, color: has ? '#227447' : afford ? '#9C4D00' : '#999086', bold: true });
-   this.modalPool.dyn(item.desc, { x: b.x + 12, y: b.y + 68, w: colW - 24, h: 30, size: 13, color: '#6A625B' });
+
+   uiCard(
+    g, b,
+    has ? '#E8F7EE' : afford ? '#FFFBF0' : '#F2EFEA',
+    has ? '#56B37C' : afford ? UI_COLORS.orange : UI_COLORS.cardStroke,
+    16,
+   );
+   this.modalPool.dyn(item.icon, { x: b.x + 10, y: b.y + 18, w: 48, h: 48, size: 30, color: UI_COLORS.textPrimary, align: Label.HorizontalAlign.CENTER });
+   this.modalPool.dyn(item.name, { x: b.x + 62, y: b.y + 10, w: colW - 72, h: 30, size: 19, color: UI_COLORS.textPrimary, bold: true });
+   this.modalPool.dyn(item.shortTag, { x: b.x + 62, y: b.y + 42, w: colW - 72, h: 24, size: 14, color: has ? UI_COLORS.green : UI_COLORS.textSecondary, bold: true });
+   this.modalPool.dyn(has ? '✅ 已拥有' : `￥${item.price.toLocaleString()}`, {
+    x: b.x + 62, y: b.y + 68, w: colW - 72, h: 26, size: 17,
+    color: has ? UI_COLORS.green : afford ? '#C86D14' : UI_COLORS.textMuted, bold: true,
+   });
    if (!has && afford) this.modalZones.push({ ...b, id: 'buy', arg: item.id });
   });
-  // 请老板喝咖啡（消耗品，随时可买）：紧跟商品网格之后
+
+  // 请老板喝咖啡（消耗品）
   const rows = Math.ceil(items.length / 2);
   const coffeePrice = STAGE_CONFIG[run.stage].coffeePrice;
-  const cb: Box = { x: 64, y: top + rows * rowH + 6, w: 592, h: 78 };
+  const cb: Box = { x: 58, y: top + rows * rowH + 10, w: 604, h: 80 };
   const afford = run.cash >= coffeePrice;
-  uiRect(g, cb, afford ? '#F2ECE1' : '#EFECE6', afford ? '#8B7968' : '#CCC4B8', 12);
-  this.modalPool.dyn(`☕ 请老板喝咖啡（怀疑度 -${COFFEE_SUSPICION_RELIEF}）￥${coffeePrice}`, { x: 80, y: cb.y + 6, w: 560, h: 66, size: 22, color: afford ? '#23201E' : '#999086', bold: true });
+  uiButton3D(g, cb, afford ? '#FFF6E5' : '#EFECE6', afford ? '#D5B278' : '#CFC8BD', false, 16, afford ? UI_COLORS.orange : UI_COLORS.cardStroke);
+  this.modalPool.dyn(`☕ 请老板喝咖啡  ·  怀疑度 -${COFFEE_SUSPICION_RELIEF}%`, { x: 80, y: cb.y + 8, w: 420, h: 64, size: 21, color: afford ? UI_COLORS.textPrimary : UI_COLORS.textMuted, bold: true });
+  this.modalPool.dyn(`￥${coffeePrice.toLocaleString()}`, { x: 500, y: cb.y + 8, w: 140, h: 64, size: 22, color: afford ? '#C86D14' : UI_COLORS.textMuted, bold: true, align: Label.HorizontalAlign.RIGHT });
   if (afford) this.modalZones.push({ ...cb, id: 'coffee' });
  }
 
  private renderStock(g: Graphics, snap: DeskSnapshot): void {
   const run = snap.run;
-  this.modalPool.dyn('📈 带薪炒股', { x: 72, y: 108, w: 500, h: 56, size: 34, color: '#23201E', bold: true });
-  this.modalPool.dyn(`可投现金 ￥${run.cash.toFixed(2)}（买定离手，有效摸鱼后自动结算）`, { x: 72, y: 170, w: 560, h: 40, size: 20, color: '#6A625B' });
-  let y = 224;
+  this.modalPool.dyn('📈 带薪炒股', { x: 64, y: 114, w: 480, h: 48, size: 32, color: UI_COLORS.textPrimary, bold: true });
+  this.modalPool.dyn(`可投现金 ￥${run.cash.toFixed(2)} · 下趟自动结算`, { x: 64, y: 168, w: 560, h: 32, size: 19, color: UI_COLORS.textSecondary });
+  let y = 216;
+
   if (run.activeStockTip) {
-   uiRect(g, { x: 64, y, w: 592, h: 88 }, '#FFF1EE', '#D94336', 12);
-   this.modalPool.dyn(`📩 内幕纸条：${run.activeStockTip.headline}`, { x: 80, y: y + 8, w: 560, h: 72, size: 20, color: '#B5261A', bold: true });
-   y += 104;
+   uiCard(g, { x: 58, y, w: 604, h: 74 }, '#FFF2EE', UI_COLORS.red, 16);
+   const targetStock = STOCKS.find(s => s.id === run.activeStockTip!.stockId)?.name ?? '';
+   this.modalPool.dyn(`📩 内幕利好：${targetStock} 看涨 ↗`, { x: 78, y: y + 14, w: 564, h: 46, size: 22, color: UI_COLORS.red, bold: true });
+   y += 90;
   }
+
   if (snap.stockFeedback) {
-   this.modalPool.dyn(snap.stockFeedback, { x: 72, y, w: 560, h: 60, size: 20, color: '#4A433D' });
-   y += 72;
+   const isWin = snap.stockFeedback.includes('红');
+   uiRect(g, { x: 58, y, w: 604, h: 46 }, isWin ? '#E8F7EE' : '#F7ECEA', undefined, 12);
+   this.modalPool.dyn(isWin ? '📈 上趟盈利落袋！' : '📉 上趟小绿，摸鱼回本！', {
+    x: 78, y: y + 6, w: 564, h: 34, size: 19, color: isWin ? UI_COLORS.green : UI_COLORS.red, bold: true,
+   });
+   y += 60;
   }
+
   if (run.activeStockBet) {
-   this.modalPool.dyn(`⏳ 已持仓：本金 ￥${run.activeStockBet.principal.toFixed(2)}（本趟结算后返还）`, { x: 72, y, w: 560, h: 60, size: 22, color: '#9C4D00', bold: true });
+   uiCard(g, { x: 58, y, w: 604, h: 110 }, '#FFF8E8', UI_COLORS.orange, 18);
+   const sName = STOCKS.find(s => s.id === run.activeStockBet!.stockId)?.name ?? '';
+   this.modalPool.dyn(`⏳ 已买入 ${sName}  ￥${run.activeStockBet.principal.toFixed(2)}`, { x: 80, y: y + 18, w: 560, h: 40, size: 24, color: '#9C4D00', bold: true });
+   this.modalPool.dyn('完成一趟有效摸鱼后自动结算盈亏', { x: 80, y: y + 62, w: 560, h: 32, size: 18, color: UI_COLORS.textSecondary });
    return;
   }
+
   STOCKS.forEach((s, i) => {
-   const b: Box = { x: 64, y: y + i * 210, w: 592, h: 194 };
-   uiRect(g, b, '#F2ECE1', '#C4AD91', 14);
+   const b: Box = { x: 58, y: y + i * 204, w: 604, h: 188 };
+   uiCard(g, b, '#F7F3EC', UI_COLORS.cardStroke, 18);
    const range = `${(s.range[0] * 100).toFixed(0)}% ~ +${(s.range[1] * 100).toFixed(0)}%`;
-   this.modalPool.dyn(`${s.name}（${s.style}）`, { x: 80, y: b.y + 10, w: 400, h: 40, size: 24, color: '#23201E', bold: true });
-   this.modalPool.dyn(`单趟波动 ${range}`, { x: 80, y: b.y + 54, w: 400, h: 34, size: 18, color: '#6A625B' });
+   this.modalPool.dyn(`${s.name}`, { x: 78, y: b.y + 14, w: 260, h: 36, size: 24, color: UI_COLORS.textPrimary, bold: true });
+   uiRect(g, { x: 350, y: b.y + 16, w: 120, h: 32 }, '#EAE4DA', undefined, 10);
+   this.modalPool.dyn(s.style, { x: 350, y: b.y + 16, w: 120, h: 32, size: 15, color: UI_COLORS.textSecondary, bold: true, align: Label.HorizontalAlign.CENTER });
+   this.modalPool.dyn(`波动 ${range}`, { x: 78, y: b.y + 56, w: 400, h: 30, size: 17, color: UI_COLORS.green, bold: true });
+
    STOCK_BET_RATIOS.forEach((ratio, j) => {
-    const rb: Box = { x: 80 + j * 190, y: b.y + 100, w: 174, h: 74 };
-    uiRect(g, rb, '#3B78B8', '#285280', 12);
-    this.modalPool.dyn(`投 ${(ratio * 100).toFixed(0)}%`, { x: rb.x, y: rb.y, w: rb.w, h: rb.h, size: 24, color: '#FFF', bold: true, align: Label.HorizontalAlign.CENTER });
+    const rb: Box = { x: 78 + j * 194, y: b.y + 98, w: 176, h: 70 };
+    uiButton3D(g, rb, UI_COLORS.blue, UI_COLORS.blueShadow, false, 14);
+    this.modalPool.dyn(`投 ${(ratio * 100).toFixed(0)}%`, { x: rb.x, y: rb.y, w: rb.w, h: rb.h, size: 22, color: '#FFF', bold: true, align: Label.HorizontalAlign.CENTER });
     if (run.cash > 0) this.modalZones.push({ ...rb, id: `bet:${s.id}:${ratio}` });
    });
   });
@@ -400,45 +630,53 @@ export class DeskView implements IScreenView<DeskSnapshot> {
 
  private renderScratch(g: Graphics, snap: DeskSnapshot): void {
   const run = snap.run;
-  this.modalPool.dyn('🎟️ 楼下好运刮卡', { x: 72, y: 108, w: 500, h: 56, size: 34, color: '#23201E', bold: true });
-  this.modalPool.dyn(`每张 ￥${SCRATCH_CARD_PRICE} · 每趟有效摸鱼补货 1 张 · 当前库存 ${run.scratchCardsAvailable} 张`, { x: 72, y: 170, w: 560, h: 40, size: 20, color: '#6A625B' });
-  // 完整概率公示（合规）
-  uiRect(g, { x: 64, y: 224, w: 592, h: 330 }, '#F2ECE1', '#C4AD91', 14);
-  this.modalPool.dyn('📋 奖池概率公示', { x: 80, y: 236, w: 500, h: 40, size: 24, color: '#23201E', bold: true });
+  this.modalPool.dyn('🎟️ 好运刮卡', { x: 64, y: 114, w: 480, h: 48, size: 32, color: UI_COLORS.textPrimary, bold: true });
+  this.modalPool.dyn(`￥${SCRATCH_CARD_PRICE}/张 · 库存 ${run.scratchCardsAvailable} 张（每趟补货 1 张）`, { x: 64, y: 168, w: 560, h: 32, size: 19, color: UI_COLORS.textSecondary });
+
+  // 合规概率公示
+  uiCard(g, { x: 58, y: 218, w: 604, h: 324 }, '#F7F3EC', UI_COLORS.cardStroke, 18);
+  this.modalPool.dyn('📋 奖池概率公示', { x: 78, y: 232, w: 500, h: 36, size: 22, color: UI_COLORS.textPrimary, bold: true });
   SCRATCH_PRIZES.forEach((p, i) => {
-   this.modalPool.dyn(`${p.label}  ￥${p.amount}`, { x: 80, y: 284 + i * 52, w: 320, h: 44, size: 22, color: '#4A433D' });
-   this.modalPool.dyn(`${(p.probability * 100).toFixed(1)}%`, { x: 440, y: 284 + i * 52, w: 200, h: 44, size: 22, color: '#9C4D00', bold: true, align: Label.HorizontalAlign.RIGHT });
+   this.modalPool.dyn(`${p.label}  ￥${p.amount}`, { x: 78, y: 278 + i * 50, w: 320, h: 40, size: 21, color: UI_COLORS.textPrimary });
+   this.modalPool.dyn(`${(p.probability * 100).toFixed(1)}%`, { x: 440, y: 278 + i * 50, w: 200, h: 40, size: 21, color: '#C86D14', bold: true, align: Label.HorizontalAlign.RIGHT });
   });
+
   if (snap.scratchResult) {
    const r = snap.scratchResult;
-   uiRect(g, { x: 64, y: 580, w: 592, h: 130 }, r.net > 0 ? '#DDF0E4' : '#EFECE6', r.net > 0 ? '#5CA374' : '#CCC4B8', 16);
-   this.modalPool.dyn(`🎉 ${r.label}！奖金 ￥${r.amount}（净${r.net >= 0 ? '赚' : '亏'} ￥${Math.abs(r.net)}）`, { x: 80, y: 596, w: 560, h: 98, size: 26, color: r.net > 0 ? '#227447' : '#6A625B', bold: true, align: Label.HorizontalAlign.CENTER });
+   uiCard(g, { x: 58, y: 572, w: 604, h: 120 }, r.net > 0 ? '#E8F7EE' : '#F2EFEA', r.net > 0 ? '#56B37C' : UI_COLORS.cardStroke, 18);
+   this.modalPool.dyn(`🎉 ${r.label}  +￥${r.amount}（净${r.net >= 0 ? '赚' : '亏'} ￥${Math.abs(r.net)}）`, {
+    x: 78, y: 586, w: 564, h: 92, size: 25, color: r.net > 0 ? UI_COLORS.green : UI_COLORS.textSecondary, bold: true, align: Label.HorizontalAlign.CENTER,
+   });
   }
+
   const canScratch = run.scratchCardsAvailable > 0 && run.cash >= SCRATCH_CARD_PRICE;
-  const sb: Box = { x: 100, y: 760, w: 520, h: 110 };
-  uiRect(g, sb, canScratch ? '#E59C3C' : '#A79B8D', '#AF7B34', 20);
-  this.modalPool.dyn(canScratch ? '👆 一键刮开！' : run.scratchCardsAvailable <= 0 ? '先去摸鱼补货～' : '摸鱼金不足', { x: sb.x, y: sb.y, w: sb.w, h: sb.h, size: 28, color: '#FFF', bold: true, align: Label.HorizontalAlign.CENTER });
+  const sb: Box = { x: 100, y: 748, w: 520, h: 104 };
+  uiButton3D(g, sb, canScratch ? UI_COLORS.orange : '#C8C0B4', canScratch ? UI_COLORS.orangeShadow : '#9E968A', false, 22);
+  this.modalPool.dyn(
+   canScratch ? '👆 立即刮开！' : run.scratchCardsAvailable <= 0 ? '先去摸鱼补货～' : '摸鱼金不足',
+   { x: sb.x, y: sb.y, w: sb.w, h: sb.h, size: 27, color: canScratch ? '#3B240B' : '#FFFFFF', bold: true, align: Label.HorizontalAlign.CENTER },
+  );
   if (canScratch) this.modalZones.push({ ...sb, id: 'scratch' });
  }
 
  private renderBossChoice(g: Graphics, snap: DeskSnapshot): void {
-  this.modalPool.dyn('💼 终极抉择', { x: 72, y: 140, w: 560, h: 70, size: 42, color: '#23201E', bold: true, align: Label.HorizontalAlign.CENTER });
-  this.modalPool.dyn(`总资产已达 ￥${snap.totalAssets.toFixed(0)}！\n老周的股权正在打折甩卖——`, { x: 88, y: 240, w: 544, h: 130, size: 26, color: '#4A433D', align: Label.HorizontalAlign.CENTER });
-  const a: Box = { x: 88, y: 440, w: 544, h: 150 };
-  const b: Box = { x: 88, y: 630, w: 544, h: 150 };
-  uiRect(g, a, '#B5261A', '#7E150C', 20);
-  this.modalPool.dyn('🏢 抄底控股福报科技\n（当老板，走上人生巅峰？）', { x: a.x, y: a.y, w: a.w, h: a.h, size: 26, color: '#FFF', bold: true, align: Label.HorizontalAlign.CENTER });
-  uiRect(g, b, '#2F8F5B', '#1C5E3A', 20);
-  this.modalPool.dyn('🌅 攒够一百万，辞职走人\n（买回属于自己的时间）', { x: b.x, y: b.y, w: b.w, h: b.h, size: 26, color: '#FFF', bold: true, align: Label.HorizontalAlign.CENTER });
+  this.modalPool.dyn('💼 终极抉择', { x: 64, y: 146, w: 592, h: 64, size: 40, color: UI_COLORS.textPrimary, bold: true, align: Label.HorizontalAlign.CENTER });
+  this.modalPool.dyn(`总资产突破 ￥${snap.totalAssets.toFixed(0)}！`, { x: 80, y: 236, w: 560, h: 48, size: 28, color: UI_COLORS.green, bold: true, align: Label.HorizontalAlign.CENTER });
+  const a: Box = { x: 84, y: 380, w: 552, h: 150 };
+  const b: Box = { x: 84, y: 570, w: 552, h: 150 };
+  uiButton3D(g, a, UI_COLORS.red, UI_COLORS.redShadow, false, 22);
+  this.modalPool.dyn('🏢 抄底控股福报科技\n当大股东，掌控公司', { x: a.x, y: a.y, w: a.w, h: a.h, size: 26, color: '#FFF', bold: true, align: Label.HorizontalAlign.CENTER });
+  uiButton3D(g, b, UI_COLORS.green, UI_COLORS.greenShadow, false, 22);
+  this.modalPool.dyn('🌅 拿钱辞职走人\n买回属于自己的时间', { x: b.x, y: b.y, w: b.w, h: b.h, size: 26, color: '#FFF', bold: true, align: Label.HorizontalAlign.CENTER });
   this.modalZones.push({ ...a, id: 'choice', arg: 'acquire' }, { ...b, id: 'choice', arg: 'resign' });
  }
 
  private renderStageUpgrade(g: Graphics, snap: DeskSnapshot): void {
-  this.modalPool.dyn('🎉 阶段晋级！', { x: 72, y: 160, w: 560, h: 70, size: 40, color: '#9C4D00', bold: true, align: Label.HorizontalAlign.CENTER });
-  this.modalPool.dyn(`新目标：${STAGE_CONFIG[snap.run.stage].noteText}`, { x: 88, y: 280, w: 544, h: 160, size: 26, color: '#4A433D', align: Label.HorizontalAlign.CENTER });
-  const ok: Box = { x: 160, y: 520, w: 400, h: 100 };
-  uiRect(g, ok, '#E59C3C', '#AF7B34', 20);
-  this.modalPool.dyn('继续摸鱼！', { x: ok.x, y: ok.y, w: ok.w, h: ok.h, size: 28, color: '#23201E', bold: true, align: Label.HorizontalAlign.CENTER });
+  this.modalPool.dyn('🎉 阶段晋级！', { x: 64, y: 170, w: 592, h: 64, size: 38, color: '#C86D14', bold: true, align: Label.HorizontalAlign.CENTER });
+  this.modalPool.dyn(STAGE_NOTE_SHORT[snap.run.stage].replace('\n', ' '), { x: 80, y: 290, w: 560, h: 80, size: 34, color: UI_COLORS.textPrimary, bold: true, align: Label.HorizontalAlign.CENTER });
+  const ok: Box = { x: 160, y: 470, w: 400, h: 96 };
+  uiButton3D(g, ok, UI_COLORS.orange, UI_COLORS.orangeShadow, false, 22);
+  this.modalPool.dyn('继续摸鱼！', { x: ok.x, y: ok.y, w: ok.w, h: ok.h, size: 28, color: '#3B240B', bold: true, align: Label.HorizontalAlign.CENTER });
   this.modalZones.push({ ...ok, id: 'close' });
  }
 
@@ -446,14 +684,20 @@ export class DeskView implements IScreenView<DeskSnapshot> {
  onTouchStart(p: TouchPoint): void {
   const list = this.modalKey ? this.modalZones : this.zones;
   for (let i = list.length - 1; i >= 0; i--) {
-   if (inside(p.x, p.y, list[i])) { this.pending = list[i]; return; }
+   if (inside(p.x, p.y, list[i])) {
+    this.pending = list[i];
+    this.pressedKey = `${list[i].id}:${list[i].arg ?? ''}`;
+    return;
+   }
   }
   this.pending = null;
+  this.pressedKey = null;
  }
 
  onTouchEnd(p: TouchPoint): void {
   const z = this.pending;
   this.pending = null;
+  this.pressedKey = null;
   if (!z || !inside(p.x, p.y, z)) return;
   if (z.id === 'intro') { this.cb.onIntroNext(); return; }
   if (z.id === 'level') { this.cb.onEnterLevel(z.arg as PlayableLevelId); return; }
@@ -464,6 +708,7 @@ export class DeskView implements IScreenView<DeskSnapshot> {
   if (z.id === 'scratch') { this.cb.onScratch(); return; }
   if (z.id === 'spotlight') { this.cb.onDismissSpotlight(); return; }
   if (z.id === 'choice') { this.cb.onFinalChoice(z.arg as 'acquire' | 'resign'); return; }
+  if (z.id === 'secretDebug') { this.cb.onSecretDebugTap(); return; }
   if (z.id === 'debugToggle') { this.cb.onDebugToggle(); return; }
   if (z.id === 'debugCash') { this.cb.onDebugAddCash(); return; }
   if (z.id === 'debugStage') { this.cb.onDebugNextStage(); return; }
@@ -473,7 +718,10 @@ export class DeskView implements IScreenView<DeskSnapshot> {
   }
  }
 
- onTouchCancel(_p: TouchPoint): void { this.pending = null; }
+ onTouchCancel(_p: TouchPoint): void {
+  this.pending = null;
+  this.pressedKey = null;
+ }
 
  toPoint(ui: Vec2): TouchPoint { return uiToLogic(this.root, ui); }
 

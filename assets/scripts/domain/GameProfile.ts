@@ -233,7 +233,11 @@ export class GameProfile {
  }
 
  /* ---- 唯一 8 步结算管线（仅 PlayableLevelId） ---- */
- settleLevelResult(result: LevelResult, ctx: LevelStartContext): SettlementReport {
+ settleLevelResult(
+  result: LevelResult,
+  ctx: LevelStartContext,
+  availableLevels?: readonly PlayableLevelId[],
+ ): SettlementReport {
   const run = this.run;
   if (result.levelId === 'boss_patrol') throw new Error('boss_patrol 不走 settleLevelResult 管线');
   const levelId = result.levelId as PlayableLevelId;
@@ -334,15 +338,25 @@ export class GameProfile {
    }
   }
 
-  // 7. 正向热点轮换（仅 >=15s；新手期 <2 关不触发）
+  // 7. 正向热点轮换（仅 >=15s；若传入 availableLevels 则仅在已开放关卡中轮换，防阶段 2 热点锁死在开发中关卡）
   if (valid) {
    const unlocked = this.unlockedLevels();
+   const playable = availableLevels
+    ? unlocked.filter(id => availableLevels.includes(id))
+    : unlocked;
    if (unlocked.length >= 2) {
-    if (prevStage === 1 && run.stage >= 2) {
-     run.hotspotLevel = 'game_work';        // 刚晋级自动指向新解锁关
+    if (playable.length === 1) {
+     run.hotspotLevel = playable[0];          // 阶段 2+ 但仅 1 关已开放时，热点稳稳落回已开放关
+    } else if (playable.length >= 2) {
+     if (prevStage === 1 && run.stage >= 2 && playable.includes('game_work')) {
+      run.hotspotLevel = 'game_work';         // 刚晋级自动指向新解锁关
+     } else {
+      const candidates = playable.filter(id => id !== levelId);
+      const pool = candidates.length > 0 ? candidates : playable;
+      run.hotspotLevel = pool[Math.floor(this.rng.next() * pool.length)];
+     }
     } else {
-     const candidates = unlocked.filter(id => id !== levelId);
-     run.hotspotLevel = candidates[Math.floor(this.rng.next() * candidates.length)];
+     run.hotspotLevel = null;
     }
    } else {
     run.hotspotLevel = null;

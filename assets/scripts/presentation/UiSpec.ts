@@ -74,20 +74,115 @@ export function uiLabel(parent: Node, name: string, str: string, spec: LabelSpec
  return l;
 }
 
+/** 统一现代轻立体色板（严格对齐阶段 1 轻写实工位设计稿） */
+export const UI_COLORS = {
+ bgWarm: '#F4EFE6',
+ cardBg: '#FAF8F4',
+ cardBgGlass: '#FAF8F4F2',
+ cardStroke: '#DCD5C9',
+ cardShadow: '#3A312A24',
+ textPrimary: '#2A2623',
+ textSecondary: '#6B625A',
+ textMuted: '#999086',
+ orange: '#F7A84B',
+ orangeTop: '#FFC26E',
+ orangeShadow: '#C77622',
+ darkBtn: '#383634',
+ darkBtnShadow: '#1D1B1A',
+ ticketBg: '#EED59B',
+ ticketStroke: '#C8A55E',
+ ticketShadow: '#B28C42',
+ green: '#269E5E',
+ greenShadow: '#187041',
+ red: '#E8523F',
+ redShadow: '#B53323',
+ blue: '#3B82F6',
+ blueShadow: '#2359B8',
+ noteBg: '#F9E892',
+ noteStroke: '#DFC763',
+ trackBg: '#E5DFD5',
+} as const;
+
 /** 圆角矩形（fill 必填，stroke 可选） */
-export function uiRect(g: Graphics, b: Box, fill: string, stroke?: string, r = 14): void {
+export function uiRect(g: Graphics, b: Box, fill: string, stroke?: string, r = 14, lineWidth = 2): void {
  g.fillColor = new Color(fill);
  g.roundRect(b.x, -b.y - b.h, b.w, b.h, r);
  g.fill();
  if (stroke) {
-  g.lineWidth = 3;
+  g.lineWidth = lineWidth;
   g.strokeColor = new Color(stroke);
   g.stroke();
  }
 }
 
+/** 精致现代轻立体卡片（浅奶油底 + 克制柔和底影 + 细描边 + 顶部微高光） */
+export function uiCard(
+ g: Graphics, b: Box,
+ fill: string = UI_COLORS.cardBgGlass,
+ stroke: string = UI_COLORS.cardStroke,
+ r = 18,
+): void {
+ // 克制柔和双层底影
+ uiRect(g, { x: b.x, y: b.y + 5, w: b.w, h: b.h }, '#3A312A18', undefined, r);
+ uiRect(g, { x: b.x, y: b.y + 2, w: b.w, h: b.h }, '#3A312A22', undefined, r);
+ // 卡片主体 + 细利落描边
+ uiRect(g, b, fill, stroke, r, 2);
+ // 顶部微高光短条
+ if (b.w > 40) {
+  uiRect(g, { x: b.x + r, y: b.y + 2, w: b.w - r * 2, h: 3 }, '#FFFFFF99', undefined, 2);
+ }
+}
+
+/** 现代轻立体按压按钮（厚投影 + 顶部微高光 + pressed 下沉 4px；返回文字纵向偏移量） */
+export function uiButton3D(
+ g: Graphics, b: Box,
+ fill: string, shadowColor: string,
+ pressed = false, r = 18, stroke?: string,
+): number {
+ const dy = pressed ? 4 : 0;
+ // 底部柔和落地影
+ uiRect(g, { x: b.x + 2, y: b.y + 9, w: b.w - 4, h: b.h - 2 }, '#2A221A26', undefined, r);
+ // 底部厚投影边
+ uiRect(g, { x: b.x, y: b.y + 6, w: b.w, h: b.h }, shadowColor, undefined, r);
+ // 按钮本体
+ const body: Box = { x: b.x, y: b.y + dy, w: b.w, h: b.h };
+ uiRect(g, body, fill, stroke, r, 2);
+ // 顶部微高光条
+ if (b.w > 44) {
+  uiRect(g, { x: body.x + Math.max(12, r * 0.7), y: body.y + 4, w: body.w - Math.max(24, r * 1.4), h: 4 }, '#FFFFFF55', undefined, 2);
+ }
+ return dy;
+}
+
+/** 票券造型按钮（左右半圆缺口 + 右侧虚线分隔 + 按压下沉；严格对齐设计稿「好运刮卡」） */
+export function uiTicketButton(g: Graphics, b: Box, enabled = true, pressed = false): number {
+ const dy = pressed ? 4 : 0;
+ const fill = enabled ? UI_COLORS.ticketBg : '#D9D1C3';
+ const shadow = enabled ? UI_COLORS.ticketShadow : '#ABA193';
+ const stroke = enabled ? UI_COLORS.ticketStroke : '#B5AC9E';
+ const r = 16;
+
+ uiRect(g, { x: b.x + 2, y: b.y + 8, w: b.w - 4, h: b.h - 2 }, '#2A221A22', undefined, r);
+ uiRect(g, { x: b.x, y: b.y + 5, w: b.w, h: b.h }, shadow, undefined, r);
+ const body: Box = { x: b.x, y: b.y + dy, w: b.w, h: b.h };
+ uiRect(g, body, fill, stroke, r, 2);
+ // 顶部微高光
+ uiRect(g, { x: body.x + 14, y: body.y + 4, w: body.w - 28, h: 3 }, '#FFFFFF66', undefined, 2);
+ // 票券右侧虚线分隔（72% 处）
+ const splitX = body.x + Math.floor(body.w * 0.72);
+ for (let sy = body.y + 10; sy < body.y + body.h - 10; sy += 12) {
+  uiRect(g, { x: splitX, y: sy, w: 2, h: 6 }, stroke, undefined, 1);
+ }
+ // 左右两侧小半圆缺口装饰
+ g.fillColor = new Color('#C9B08A');
+ g.circle(body.x, -(body.y + body.h / 2), 7);
+ g.circle(body.x + body.w, -(body.y + body.h / 2), 7);
+ g.fill();
+ return dy;
+}
+
 /** 水平进度条（底槽 + 填充，pct 0~1） */
-export function uiProgressBar(g: Graphics, b: Box, pct: number, fillColor: string, trackColor = '#EAE0D2'): void {
+export function uiProgressBar(g: Graphics, b: Box, pct: number, fillColor: string, trackColor: string = UI_COLORS.trackBg): void {
  uiRect(g, b, trackColor, undefined, b.h / 2);
  const p = Math.min(1, Math.max(0, pct));
  if (p > 0) {
@@ -95,9 +190,9 @@ export function uiProgressBar(g: Graphics, b: Box, pct: number, fillColor: strin
  }
 }
 
-/** 通用按钮绘制（矩形 + 居中文案由调用方 dyn 绘制，此处只管盒子） */
+/** 通用按钮绘制（兼容旧调用方） */
 export function uiButton(g: Graphics, b: Box, fill: string, stroke: string, r = 18): void {
- uiRect(g, b, fill, stroke, r);
+ uiButton3D(g, b, fill, stroke, false, r);
 }
 
 /** 全屏半透明遮罩 */

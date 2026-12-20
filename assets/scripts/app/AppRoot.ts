@@ -16,6 +16,8 @@ import type { DeskSnapshot, DeskModal } from '../presentation/DeskView';
 import { EndingView } from '../presentation/EndingView';
 import type { EndingSnapshot } from '../presentation/EndingView';
 import { PauseOverlay } from '../presentation/PauseOverlay';
+import { FxLayer } from '../presentation/FxLayer';
+import { UI_COLORS } from '../presentation/UiSpec';
 import { GameProfile, parseSaveEnvelope } from '../domain/GameProfile';
 import type { SettlementReport } from '../domain/GameProfile';
 import { FixedStepClock } from '../domain/Clock';
@@ -29,8 +31,10 @@ import type { IScreenView } from '../presentation/ViewContract';
 
 const { ccclass } = _decorator;
 
-/** 开发调试开关：仅开发模式置 true；Batch 6 上线收口关闭 */
-const DEV_DEBUG = true;
+/** 开发调试开关：默认关闭；连点顶栏余额 5 次（2 秒内）可唤出隐藏调试工具 */
+const DEV_DEBUG = false;
+/** 当前已实装可玩关卡列表（第 4/5 批开放 game_work / coffee 后追加） */
+const AVAILABLE_LEVELS: readonly PlayableLevelId[] = ['stall'];
 
 type AppState = 'OPENING' | 'DESK' | 'LEVEL' | 'BOSS_PATROL' | 'ENDING';
 
@@ -45,6 +49,7 @@ export class AppRoot extends Component {
  private stallView!: StallView;
  private endingView!: EndingView;
  private overlay!: PauseOverlay;
+ private fxLayer!: FxLayer;
  private active: IScreenView<unknown> | null = null;
 
  private session: StallSession | null = null;
@@ -62,14 +67,17 @@ export class AppRoot extends Component {
  private finalCash: number | null = null;
  /** 关卡内暂停原因（PauseOverlay 恢复用） */
  private overlayReasons = new Set<'background' | 'focus' | 'orientation' | 'stall'>();
+ private debugUnlocked = DEV_DEBUG;
  private debugOpen = false;
+ private secretTapCount = 0;
+ private secretTapLastMs = 0;
  private lastW = -1;
  private lastH = -1;
 
  start(): void {
   view.setDesignResolutionSize(720, 1280, ResolutionPolicy.SHOW_ALL);
   const camera = this.node.getComponent(Canvas)?.cameraComponent;
-  if (camera) camera.clearColor = new Color('#EDE6DA');
+  if (camera) camera.clearColor = new Color(UI_COLORS.bgWarm);
   this.profile = new GameProfile(defaultRng, parseSaveEnvelope(this.platform.loadStorage(SAVE_KEY)));
   this.platform.bindLifecycle(
    reason => this.onBackground(reason),
@@ -105,10 +113,18 @@ export class AppRoot extends Component {
    },
    onCloseModal: () => { this.deskModal = 'none'; },
    onBuyItem: id => {
-    if (this.profile.buyItem(id)) { this.audio.play('clean'); this.save(); }
+    if (this.profile.buyItem(id)) {
+     this.audio.play('clean');
+     this.fxLayer?.spawnFloatCash(360, 420, '✅ 装备已生效！', UI_COLORS.green);
+     this.save();
+    }
    },
    onBuyCoffee: () => {
-    if (this.profile.buyCoffee()) { this.audio.play('cup'); this.save(); }
+    if (this.profile.buyCoffee()) {
+     this.audio.play('cup');
+     this.fxLayer?.spawnFloatCash(360, 160, '☕ 怀疑度 -30%', UI_COLORS.green);
+     this.save();
+    }
    },
    onBetStock: (sid, ratio) => {
     if (this.profile.placeStockBet(sid, ratio)) { this.audio.play('paper'); this.save(); }
@@ -119,6 +135,10 @@ export class AppRoot extends Component {
      this.scratchResult = out;
      this.audio.play(out.net > 0 ? 'coin' : 'paper', 0.55);
      this.platform.vibrateShort(out.net > 0 ? 'medium' : 'light');
+     if (out.amount > 0) {
+      this.fxLayer?.spawnFloatCash(360, 620, `+￥${out.amount}`, UI_COLORS.green, 36);
+      this.fxLayer?.spawnFlyCoins(360, 640, 120, 68, 7);
+     }
      this.save();
      this.maybeFinalChoice();
     }
@@ -137,19 +157,30 @@ export class AppRoot extends Component {
      this.showEnding(next);
     }
    },
+   onSecretDebugTap: () => {
+    const now = Date.now();
+    if (now - this.secretTapLastMs > 2000) this.secretTapCount = 0;
+    this.secretTapLastMs = now;
+    this.secretTapCount++;
+    if (this.secretTapCount >= 5) {
+     this.secretTapCount = 0;
+     this.debugUnlocked = !this.debugUnlocked;
+     this.debugOpen = this.debugUnlocked;
+    }
+   },
    onDebugAddCash: () => {
-    if (!DEV_DEBUG) return;
+    if (!this.debugUnlocked) return;
     this.profile.run.cash += 100_000;
     this.profile.run.cumulativeEarned += 100_000;
     this.profile.checkEndingTrigger();
     this.save();
    },
    onDebugNextStage: () => {
-    if (!DEV_DEBUG || this.profile.run.stage >= 4) return;
+    if (!this.debugUnlocked || this.profile.run.stage >= 4) return;
     const s = this.profile.run.stage;
     this.profile.run.stage = (s + 1) as 1 | 2 | 3 | 4;
     this.profile.run.cumulativeEarned = Math.max(this.profile.run.cumulativeEarned, STAGE_CONFIG[s].nextThreshold);
-    if (s + 1 === 2) this.profile.run.hotspotLevel = 'game_work';
+    if (s + 1 === 2) this.profile.run.hotspotLevel = AVAILABLE_LEVELS[0];
     this.save();
    },
    onDebugToggle: () => { this.debugOpen = !this.debugOpen; },
@@ -162,18 +193,13 @@ export class AppRoot extends Component {
    onPaper: () => this.session?.handleAction({ type: 'stall_paper' }),
    onAnswer: i => this.session?.handleAction({ type: 'stall_answer', optionIndex: i }),
    onLeave: () => this.session?.handleAction({ type: 'leave' }),
-   onStart: () => {
-    this.session?.resume('menu');
-    this.stallView.clearModal();
+   onGoShop: () => {
     this.audio.play('paper');
-   },
-   onBuy: id => {
-    if (this.profile.buyItem(id)) { this.audio.play('clean'); this.save(); this.refreshResultModal(); }
+    this.leaveLevelToDesk(true);
    },
    onNext: () => {
-    // 结算完成回工位（垂直切片主干：关卡 → 工位决策）
     this.audio.play('paper');
-    this.leaveLevelToDesk();
+    this.leaveLevelToDesk(false);
    },
   });
 
@@ -193,6 +219,8 @@ export class AppRoot extends Component {
   });
 
   this.overlay = new PauseOverlay(this.node, () => this.resumeFromOverlay());
+  // 独立顶层特效层（挂在 Canvas 最顶层）
+  this.fxLayer = new FxLayer(this.node);
 
   // 初始路由：存档已看过开场 → 直接工位
   if (this.profile.run.introSeen) {
@@ -237,16 +265,23 @@ export class AppRoot extends Component {
    onStall: () => this.showOverlay('stall'),
   });
   this.finalCash = null;
-  this.session.pause('menu');
-  this.stallView.showEntry('entry-' + this.serial);
+  this.stallView.clearModal();
   this.switchState('LEVEL');
  }
 
- private leaveLevelToDesk(): void {
+ private leaveLevelToDesk(openShop = false): void {
+  const earned = this.finalCash ?? 0;
   this.session?.dispose();
   this.session = null;
   this.clock = null;
   this.switchState('DESK');
+  if (openShop && !this.profile.run.pendingFinalChoice) {
+   this.deskModal = 'shop';
+  }
+  if (earned > 0) {
+   this.fxLayer?.spawnFloatCash(360, 960, `+￥${earned.toFixed(2)}`, UI_COLORS.green, 34);
+   this.fxLayer?.spawnFlyCoins(360, 980, 120, 68, 7);
+  }
   this.maybeFinalChoice();
  }
 
@@ -338,6 +373,7 @@ export class AppRoot extends Component {
   this.stallView.layout(size.width, size.height, insets);
   this.endingView.layout(size.width, size.height, insets);
   this.overlay.layout(size.width, size.height, insets);
+  this.fxLayer?.layout(size.width, size.height, insets);
   // 横屏判定用可见逻辑尺寸（与画布同一坐标空间；screen.windowSize 物理像素在
   // fitWidth 竖屏策略下可能与逻辑方向不一致，导致误弹"请竖屏"）
   const landscape = size.width > size.height;
@@ -367,8 +403,8 @@ export class AppRoot extends Component {
    stockFeedback: this.stockFeedback,
    introStep: this.introStep,
    unlockedLevels: this.profile.unlockedLevels(),
-   devLevels: ['game_work', 'coffee'],   // Batch 4/5 落地后移除
-   debugVisible: DEV_DEBUG,
+   devLevels: ['game_work', 'coffee'],   // 第 4/5 批落地后移除
+   debugVisible: this.debugUnlocked,
    debugOpen: this.debugOpen,
   };
  }
@@ -399,14 +435,12 @@ export class AppRoot extends Component {
   const r = this.session?.getResult();
   if (!r) return;
   const gearKey = this.profile.run.ownedItemIds.join(',');
-  this.stallView.showResultAndShop(`res-${this.serial}-${this.profile.run.cash}-${gearKey}`, this.stallSnapshot());
+  this.stallView.showResult(`res-${this.serial}-${this.profile.run.cash}-${gearKey}`, this.stallSnapshot());
  }
 
  /* ---- 帧循环 ---- */
  update(dt: number): void {
   if (!this.deskView || this.dead) return;
-  // 首帧/下一帧/尺寸变化兜底重排：setDesignResolutionSize 后可见区可能晚一帧才稳定，
-  // 窗口 resize 事件之外再比对一次可见逻辑尺寸，保证 720×1280 始终居中缩放。
   const vs = view.getVisibleSize();
   if (vs.width !== this.lastW || vs.height !== this.lastH) this.layout();
 
@@ -415,10 +449,22 @@ export class AppRoot extends Component {
    for (const ev of this.session.drainFeedback()) {
     if (ev.sfx) this.audio.play(ev.sfx);
     if (ev.haptic) this.platform.vibrateShort(ev.haptic);
+    if (ev.sfx === 'coin' || ev.sfx === 'success') {
+     this.fxLayer?.spawnFloatCash(360, 420, '+￥', UI_COLORS.green, 32);
+    } else if (ev.sfx === 'failure') {
+     this.fxLayer?.triggerShake(this.stallView.root, 0.26, 12);
+    }
    }
+   const st = this.session.state;
+   const danger = st.speakerAlert ? 0.9 : st.numb >= 75 ? (st.numb - 65) / 35 : 0;
+   this.fxLayer?.setDangerVignette(danger);
+
    const result = this.session.getResult();
    if (result && this.finalCash === null) {
-    const report = this.profile.settleLevelResult(result, this.ctx);
+    if (result.outcome === 'busted') {
+     this.fxLayer?.triggerShake(this.stallView.root, 0.28, 14);
+    }
+    const report = this.profile.settleLevelResult(result, this.ctx, AVAILABLE_LEVELS);
     this.finalCash = report.levelCash;
     this.lastReport = report;
     if (report.stockNet !== 0) {
@@ -428,20 +474,23 @@ export class AppRoot extends Component {
     this.refreshResultModal();
    }
    this.stallView.render(this.stallSnapshot());
-   // PauseOverlay 叠加渲染
    this.overlay.render({
     visible: this.overlayReasons.size > 0,
     landscape: this.isLandscape(),
    });
   } else if (this.state === 'OPENING' || this.state === 'DESK') {
-   // 终局二选一强制弹出（任何资产变动路径达标后统一在此收口）
    if (this.profile.run.pendingFinalChoice && this.deskModal !== 'boss_choice') {
     this.deskModal = 'boss_choice';
    }
+   const susp = this.profile.run.suspicion;
+   this.fxLayer?.setDangerVignette(susp >= 70 ? (susp - 60) / 40 : 0);
    this.deskView.render(this.deskSnapshot());
   } else if (this.state === 'ENDING') {
+   this.fxLayer?.setDangerVignette(0);
    this.endingView.render(this.endingSnapshot());
   }
+
+  this.fxLayer?.update(dt);
  }
 
  /* ---- 触摸分发（PauseOverlay 优先拦截） ---- */
@@ -497,5 +546,6 @@ export class AppRoot extends Component {
   this.stallView?.dispose();
   this.endingView?.dispose();
   this.overlay?.dispose();
+  this.fxLayer?.dispose();
  }
 }

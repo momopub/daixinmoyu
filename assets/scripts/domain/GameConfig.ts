@@ -102,28 +102,31 @@ export interface ShopItemDef {
  dividendPerTrip?: number;
  /** 收益加成（防窥膜耳机套装第 1 关 +20%） */
  incomeBonus?: number;
+ /** 极简视觉图标 + 6~8 字核心标签（V2.2 减字版商店卡） */
+ icon: string;
+ shortTag: string;
  desc: string;
 }
 
 export const SHOP_ITEMS: readonly ShopItemDef[] = [
  // A. 摸鱼装备（6 件）
- { id: 'tissue', name: '自带抽纸', category: 'gear', price: 20, unlockStage: 1, level: 'stall', desc: '第 1 关彻底化解没纸危机并额外 +￥5（受倍率加成）' },
- { id: 'privacy_headset', name: '防窥膜耳机套装', category: 'gear', price: 55, unlockStage: 1, level: 'stall', incomeBonus: 0.2, desc: '第 1 关免疫手机突发外放，且第 1 关收益 +20%' },
- { id: 'silent_mousepad', name: '静音鼠标垫', category: 'gear', price: 350, unlockStage: 2, level: 'game_work', desc: '第 2 关老板巡逻靠近速度 -30%' },
- { id: 'auto_switch_script', name: '自动切屏脚本', category: 'gear', price: 800, unlockStage: 2, level: 'game_work', desc: '第 2 关切回 Excel 时连击不立即清零（衰减速度减半）' },
- { id: 'ai_reply_plugin', name: 'AI 敷衍回复插件', category: 'gear', price: 5_000, unlockStage: 3, level: 'coffee', desc: '第 3 关工作群催表自动缓冲 +2 秒' },
- { id: 'iced_americano_pass', name: '冰美式包月卡', category: 'gear', price: 12_000, unlockStage: 3, level: 'coffee', desc: '第 3 关每趟自带 1 次“顺手递咖啡免死金牌”（挡一次遇老板抓包，永久生效）' },
+ { id: 'tissue', name: '自带抽纸', category: 'gear', price: 20, unlockStage: 1, level: 'stall', icon: '🧻', shortTag: '免没纸 · +￥5', desc: '第 1 关彻底化解没纸危机并额外 +￥5（受倍率加成）' },
+ { id: 'privacy_headset', name: '防窥膜耳机', category: 'gear', price: 55, unlockStage: 1, level: 'stall', incomeBonus: 0.2, icon: '🎧', shortTag: '防外放 · 收益+20%', desc: '第 1 关免疫手机突发外放，且第 1 关收益 +20%' },
+ { id: 'silent_mousepad', name: '静音鼠标垫', category: 'gear', price: 350, unlockStage: 2, level: 'game_work', icon: '🖱️', shortTag: '老板靠近 -30%', desc: '第 2 关老板巡逻靠近速度 -30%' },
+ { id: 'auto_switch_script', name: '自动切屏脚本', category: 'gear', price: 800, unlockStage: 2, level: 'game_work', icon: '⌨️', shortTag: '切屏连击衰减减半', desc: '第 2 关切回 Excel 时连击不立即清零（衰减速度减半）' },
+ { id: 'ai_reply_plugin', name: 'AI 敷衍插件', category: 'gear', price: 5_000, unlockStage: 3, level: 'coffee', icon: '🤖', shortTag: '催表反应 +2秒', desc: '第 3 关工作群催表自动缓冲 +2 秒' },
+ { id: 'iced_americano_pass', name: '冰美式包月卡', category: 'gear', price: 12_000, unlockStage: 3, level: 'coffee', icon: '🧋', shortTag: '每趟挡 1 次抓包', desc: '第 3 关每趟自带 1 次“顺手递咖啡免死金牌”（挡一次遇老板抓包，永久生效）' },
  // B. 职场人脉（2 件）
- { id: 'receptionist_milktea', name: '给前台小妹带奶茶', category: 'contact', price: 600, unlockStage: 2, desc: '第 1 关保洁自动放行；第 2~3 关老板靠近提前 1.5s 红灯预警；每回合 50% 概率获得股市看涨小纸条' },
- { id: 'guard_phone_fix', name: '帮保安大叔修手机', category: 'contact', price: 6_000, unlockStage: 3, desc: '第 3 关遇老板自动高亮最优躲避项；股市看涨小纸条触发率提升至 100%' },
+ { id: 'receptionist_milktea', name: '前台小妹奶茶', category: 'contact', price: 600, unlockStage: 2, icon: '🥤', shortTag: '预警+1.5s · 50%内幕', desc: '第 1 关保洁自动放行；第 2~3 关老板靠近提前 1.5s 红灯预警；每回合 50% 概率获得股市看涨小纸条' },
+ { id: 'guard_phone_fix', name: '保安大叔修手机', category: 'contact', price: 6_000, unlockStage: 3, icon: '📱', shortTag: '100%内幕 · 躲避加成', desc: '第 3 关遇老板自动高亮最优躲避项；股市看涨小纸条触发率提升至 100%' },
  // C. 资本跃迁（3 件：100% 原价计入总资产，分红占比 ≤35%）
- { id: 'moyu_blog', name: '带薪写摸鱼公众号', category: 'capital', price: 1_200, unlockStage: 2, dividendPerTrip: 300, desc: '每趟有效摸鱼分红 +￥300' },
- { id: 'capsule_coffee_machine', name: '承包茶水间胶囊咖啡机', category: 'capital', price: 10_000, unlockStage: 3, dividendPerTrip: 2_800, desc: '每趟有效摸鱼分红 +￥2,800' },
- { id: 'dark_share', name: '抄底离职高管打折暗股', category: 'capital', price: 120_000, unlockStage: 4, dividendPerTrip: 42_000, desc: '每趟有效摸鱼分红 +￥42,000' },
+ { id: 'moyu_blog', name: '摸鱼公众号', category: 'capital', price: 1_200, unlockStage: 2, dividendPerTrip: 300, icon: '📰', shortTag: '每趟分红 +￥300', desc: '每趟有效摸鱼分红 +￥300' },
+ { id: 'capsule_coffee_machine', name: '茶水间咖啡机', category: 'capital', price: 10_000, unlockStage: 3, dividendPerTrip: 2_800, icon: '☕', shortTag: '每趟分红 +￥2,800', desc: '每趟有效摸鱼分红 +￥2,800' },
+ { id: 'dark_share', name: '高管打折暗股', category: 'capital', price: 120_000, unlockStage: 4, dividendPerTrip: 42_000, icon: '📜', shortTag: '每趟分红 +￥42,000', desc: '每趟有效摸鱼分红 +￥42,000' },
  // D. 生活疗愈（3 件：每件翻车怀疑度永久 -5）
- { id: 'succulent', name: '桌面小多肉', category: 'life', price: 30, unlockStage: 1, desc: '工位长出第一抹绿色；翻车怀疑度 -5%' },
- { id: 'cat_food', name: '流浪猫猫粮', category: 'life', price: 500, unlockStage: 2, desc: '窗边出现小猫探头（结局 2 暖心画面）；翻车怀疑度 -5%' },
- { id: 'parents_checkup', name: '爸妈体检卡', category: 'life', price: 6_000, unlockStage: 3, desc: '放在桌面相框旁（结局暖心文案）；翻车怀疑度 -5%' },
+ { id: 'succulent', name: '桌面小多肉', category: 'life', price: 30, unlockStage: 1, icon: '🪴', shortTag: '翻车怀疑度 -5%', desc: '工位长出第一抹绿色；翻车怀疑度 -5%' },
+ { id: 'cat_food', name: '流浪猫猫粮', category: 'life', price: 500, unlockStage: 2, icon: '🐈', shortTag: '翻车怀疑度 -5%', desc: '窗边出现小猫探头（结局 2 暖心画面）；翻车怀疑度 -5%' },
+ { id: 'parents_checkup', name: '爸妈体检卡', category: 'life', price: 6_000, unlockStage: 3, icon: '🩺', shortTag: '翻车怀疑度 -5%', desc: '放在桌面相框旁（结局暖心文案）；翻车怀疑度 -5%' },
 ];
 
 export const SHOP_ITEM_MAP: ReadonlyMap<string, ShopItemDef> = new Map(SHOP_ITEMS.map(i => [i.id, i]));
