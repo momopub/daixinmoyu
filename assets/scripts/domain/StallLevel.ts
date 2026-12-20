@@ -1,248 +1,260 @@
 /**
- * 《带薪摸鱼》第 1 关：1 号隔间（V2.1 完全体，Batch 2）。
- * 实现 ILevelSession：LevelStartContext 锁趟 + FixedStepClock 驱动 + IRng 注入 +
- * 时间倍率分段积分（0~15s 1.0x / 15~30s 1.6x / 30s+ 2.5x）+ handleAction 统一入口。
- * 只汇报原始收益（RawLevelIncome），最终折算由 IncomeCalc.calcLevelIncome 统一完成。
- * V2.1 三大痛点修复：① 活动脚踝 3 秒冷却；② 门缝只画鞋子视觉特征（视图层去身份文字）；
- * ③ 3 类访客各 3 组话术、真随机访客、每次随机打乱正确答案位置。
- * 纯 TypeScript，零引擎依赖。
+ * 《带薪摸鱼》第 1 关：1 号隔间（V2.2 终极物理微操版）。
+ * - 平时核心：纯操作驱动（不刷手机 ￥0/s），大屏手机上滑刷短视频（￥1.10→1.55/s）+ 抢群红包（+￥4~7）+ 划走外放陷阱（+￥3~4）；
+ * - 3 种物理动作突发危机（彻底砍掉旧看鞋三选一，零背题）：
+ *   1) lock：有人猛拧门锁 → 狂点右侧金属门闩顶满 100% 劝退（+￥3~4）；
+ *   2) mop：保洁湿拖把捅进门缝 → 直接划走/踢出湿拖把（+￥3~4；前台小妹人脉自动放行）；
+ *   3) boss_qte：老周头像气泡门外查岗 → 指针进入绿色最佳演技区点击装病（+￥5）；
+ * - 体力管理：长按左下「活动腿脚」快速降腿麻（期间停止跳钱）；
+ * - 黄金 15 秒首趟：带教学防翻车保护，15s 后无缝衔接常规循环。
  */
 import type { FeedbackEvent, IRng, LevelId, PauseReason } from './Types';
 import type { ILevelSession, LevelAction, LevelResult, LevelStartContext, RawLevelIncome } from './LevelContract';
 import { integrateTimeMultiplier, VALID_TRIP_SECONDS } from './IncomeCalc';
 import { STALL_PARAMS, SHOP_ITEM_MAP } from './GameConfig';
 
-export type ShoeType = 'boss' | 'colleague' | 'cleaner';
+export type CrisisKind = 'lock' | 'mop' | 'boss_qte';
+export type FirstTripHint = 'tap_phone' | 'mute' | 'boss_qte' | 'leave' | null;
+export type PhoneCardKind = 'video' | 'redpacket' | 'loud_trap';
 
-export interface VisitorOption {
- text: string;
- correct: boolean;
- reply: string;
+export interface PhoneFeedCard {
+ id: number;
+ kind: PhoneCardKind;
+ themeIndex: number;
+ title: string;
+ claimed: boolean;
+ trapElapsed: number;
+ trapDuration: number;
 }
 
-export interface DoorVisitor {
+export interface StallCrisis {
  id: number;
- shoe: ShoeType;
- line: string;
- /** 已随机打乱顺序的 3 个应答选项 */
- options: VisitorOption[];
+ kind: CrisisKind;
  elapsed: number;
  duration: number;
+ /** lock 危机：顶住门闩进度 0~100 */
+ lockProgress: number;
+ /** boss_qte 危机：演技条指针 0~1 与方向 */
+ qteCursor: number;
+ qteDir: 1 | -1;
+ tutorialProtected?: boolean;
 }
+
+export interface SpeakerAlert {
+ elapsed: number;
+ duration: number;
+ tutorialProtected?: boolean;
+}
+
+const VIDEO_TITLES = [
+ '🐱 橘猫翻车现场',
+ '🍜 深夜碳水拉面',
+ '🎮 残血极限反杀',
+ '🏖️ 裸辞环游 Vlog',
+ '🐶 萨摩耶拆家记',
+ '☕ 咖啡拉花教学',
+] as const;
 
 export interface StallState {
  sessionId: string;
- /** 已推进 tick 数（tickMs=20 → durationSec = tick * 0.02） */
  tick: number;
- browsing: boolean;
+ /** 手机连击蓄能槽 0~1（=0 不涨钱，>0 享 1.10~1.55/s） */
+ combo: number;
+ phoneCard: PhoneFeedCard;
+ /** 是否正在按住活动腿脚（降腿麻，期间停止跳钱） */
+ shaking: boolean;
  numb: number;
- /** 活动脚踝剩余冷却（tick） */
- stretchCooldownTicks: number;
- speakerAlert: null | { elapsed: number; duration: number; text: string };
+ headsetShieldLeft: number;
+ speakerAlert: SpeakerAlert | null;
  noPaperAlert: boolean;
- visitor: DoorVisitor | null;
- feedText: string;
- /** HUD 实时预览：本趟原始收益（未乘阶段/热点/折扣） */
+ /** 当前进行中的物理突发危机（lock / mop / boss_qte） */
+ crisis: StallCrisis | null;
+ isFirstTrip: boolean;
+ firstTripHint: FirstTripHint;
+ tutorialHintText: string | null;
  rawTimedIncome: number;
  rawEventBonus: number;
 }
 
-/* ============ 3 类访客 × 3 组话术（V2.1 痛点③） ============ */
-interface DialogueSet { line: string; correct: VisitorOption; wrong: [VisitorOption, VisitorOption]; }
-
-const BOSS_SETS: readonly DialogueSet[] = [
- {
-  line: '门外传来声音：“小王在里面吗？刚群里那个表急着要！”',
-  correct: { text: '“嘶…吃坏肚子了，马上好！”', correct: true, reply: '老板：“行吧注意身体，表我先找小李弄！”' },
-  wrong: [
-   { text: '“催什么催，没看在忙吗！”', correct: false, reply: '' },
-   { text: '“我在里面睡午觉呢！”', correct: false, reply: '' },
-  ],
- },
- {
-  line: '门外传来两声不轻不重的敲门：“里面谁啊？半小时了，出来对下季度 OKR。”',
-  correct: { text: '“老周我肚子绞痛，缓两分钟就回！”', correct: true, reply: '老板：“啧，年轻人肠胃不行啊，去吧去吧。”' },
-  wrong: [
-   { text: '“OKR 是什么？没听说过！”', correct: false, reply: '' },
-   { text: '“您先对，我隔着门听着呢！”', correct: false, reply: '' },
-  ],
- },
- {
-  line: '门外皮鞋声停住：“这隔间怎么反锁这么久？公司厕所是给你办公的？”',
-  correct: { text: '“抱歉老板，中午外卖不太干净…”', correct: true, reply: '老板：“行了行了，注意点，别占着坑不干活。”' },
-  wrong: [
-   { text: '“我在思考公司战略！”', correct: false, reply: '' },
-   { text: '“马上辞职，别管我！”', correct: false, reply: '' },
-  ],
- },
-];
-
-const COLLEAGUE_SETS: readonly DialogueSet[] = [
- {
-  line: '有人疯狂晃门把手：“兄弟快点啊，我真的憋不住了！”',
-  correct: { text: '“咳嗽两声：里面有人！”', correct: true, reply: '同事：“行行行，那我去楼上那间！”' },
-  wrong: [
-   { text: '“在帮老板改重要方案呢！”', correct: false, reply: '' },
-   { text: '沉默不语装死', correct: false, reply: '' },
-  ],
- },
- {
-  line: '隔壁传来敲墙声：“哥们儿，带纸了吗？顺便问下你还要多久？”',
-  correct: { text: '“快了快了，纸我这儿也没有，你问问保洁！”', correct: true, reply: '同事：“好嘞，谢了兄弟！”' },
-  wrong: [
-   { text: '“纸有，拿你工牌来换！”', correct: false, reply: '' },
-   { text: '“我在开电话会，勿扰！”', correct: false, reply: '' },
-  ],
- },
- {
-  line: '门外急促脚步：“1 号间的朋友，楼下奶茶拼单差你一个，出不出来？”',
-  correct: { text: '“帮我带一杯，钱转你了，我先蹲会儿！”', correct: true, reply: '同事：“懂你，老规矩少糖去冰！”' },
-  wrong: [
-   { text: '“举报你上班买奶茶！”', correct: false, reply: '' },
-   { text: '“什么奶茶？我在见客户！”', correct: false, reply: '' },
-  ],
- },
-];
-
-const CLEANER_SETS: readonly DialogueSet[] = [
- {
-  line: '门外响起拖把声：“小伙子，我要进来拖地收垃圾咯！”',
-  correct: { text: '“阿姨稍等两分钟马上就好！”', correct: true, reply: '保洁阿姨：“好好，不急哈，你慢慢来！”' },
-  wrong: [
-   { text: '“别敲了，我在打电话！”', correct: false, reply: '' },
-   { text: '“今天不用拖了！”', correct: false, reply: '' },
-  ],
- },
- {
-  line: '门外推车轱辘声停住：“里面有人伐？垃圾桶要清空了哦。”',
-  correct: { text: '“有人有人，阿姨您先忙别间！”', correct: true, reply: '保洁阿姨：“晓得咯，等下来收。”' },
-  wrong: [
-   { text: '“垃圾桶我自己会倒！”', correct: false, reply: '' },
-   { text: '“您直接进来吧没关系！”', correct: false, reply: '' },
-  ],
- },
- {
-  line: '拖把杆碰到门板：“检查卫生咯，里面没人我就开门了？”',
-  correct: { text: '“有人！马上就好，麻烦阿姨等等！”', correct: true, reply: '保洁阿姨：“哦哟有人啊，那你快点哦。”' },
-  wrong: [
-   { text: '“卫生我很满意，走吧！”', correct: false, reply: '' },
-   { text: '（继续沉默刷手机）', correct: false, reply: '' },
-  ],
- },
-];
-
-const FEED_TOPICS = [
- '热搜：打工人带薪如厕年均多赚2000元',
- '吃瓜：隔壁组产品经理又和前端吵起来了',
- '刷到搞笑猫片，差点笑出声…',
- '朋友圈：老板转发了《把公司当成家》',
- '摸鱼计算器：今天已经回本一杯奶茶了！',
-];
-
 const TICK_SEC = STALL_PARAMS.tickMs / 1000;
-const secToTicks = (s: number) => Math.round(s / TICK_SEC);
+const secToTicks = (sec: number): number => Math.max(1, Math.round(sec / TICK_SEC));
 
 export class StallSession implements ILevelSession<StallState> {
  readonly levelId: LevelId = 'stall';
  readonly state: StallState;
  private readonly pauseSet = new Set<PauseReason>();
+ get pauses(): ReadonlySet<PauseReason> { return this.pauseSet; }
+
  private readonly owned: ReadonlySet<string>;
- private nextId = 1;
- private feedbackSeq = 0;
- private feedback: FeedbackEvent[] = [];
- private visitorCooldown: number;
- private speakerCooldown: number;
+ private crisisCooldown: number;
  private paperChecked = false;
+ private flawlessRun = true;
+ private nextId = 1;
+ private cardSeq = 1;
+ private fbSeq = 1;
+ private feedback: FeedbackEvent[] = [];
  private result: LevelResult | null = null;
  private disposed = false;
- /** 全程零翻车零风险失误（答错/漏接/超时/无纸扣款均破坏） */
- private flawlessRun = true;
+
+ private ftSpeakerFired = false;
+ private ftBossFired = false;
+ private ftScriptDone = false;
 
  constructor(private readonly ctx: LevelStartContext, private readonly rng: IRng) {
   this.owned = ctx.ownedItemIds;
+  const isFirst = Boolean(ctx.isFirstTrip);
   this.state = {
    sessionId: ctx.sessionId,
    tick: 0,
-   browsing: true,
+   combo: 0,
+   phoneCard: this.makeCard('video'),
+   shaking: false,
    numb: 0,
-   stretchCooldownTicks: 0,
+   headsetShieldLeft: this.owned.has('privacy_headset') ? 1 : 0,
    speakerAlert: null,
    noPaperAlert: false,
-   visitor: null,
-   feedText: '刚进 1 号隔间，信号满格，开始带薪摸鱼…',
+   crisis: null,
+   isFirstTrip: isFirst,
+   firstTripHint: isFirst ? 'tap_phone' : null,
+   tutorialHintText: null,
    rawTimedIncome: 0,
    rawEventBonus: 0,
   };
-  this.visitorCooldown = this.patrolTicks(secToTicks(STALL_PARAMS.firstVisitorDelaySec));
-  this.speakerCooldown = this.randTicks(STALL_PARAMS.speakerGapRange);
+  this.crisisCooldown = this.patrolTicks(secToTicks(STALL_PARAMS.firstVisitorDelaySec));
  }
 
- get pauses(): ReadonlySet<PauseReason> { return this.pauseSet; }
+ private makeCard(kind: PhoneCardKind): PhoneFeedCard {
+  const themeIndex = Math.floor(this.rng.next() * VIDEO_TITLES.length);
+  const title = kind === 'redpacket'
+   ? '🧧 摸鱼群红包'
+   : kind === 'loud_trap'
+    ? '🔊 土味神曲外放！'
+    : VIDEO_TITLES[themeIndex];
+  return {
+   id: this.cardSeq++,
+   kind,
+   themeIndex,
+   title,
+   claimed: false,
+   trapElapsed: 0,
+   trapDuration: secToTicks(STALL_PARAMS.loudTrapSwipeWindowSec),
+  };
+ }
+
+ private nextPhoneCard(): PhoneFeedCard {
+  const s = this.state;
+  if (s.isFirstTrip && !this.ftScriptDone) {
+   return this.makeCard(this.cardSeq === 3 ? 'redpacket' : 'video');
+  }
+  const r = this.rng.next();
+  if (r < 0.22) return this.makeCard('redpacket');
+  if (r < 0.40 && s.phoneCard.kind !== 'loud_trap') return this.makeCard('loud_trap');
+  return this.makeCard('video');
+ }
+
+ private patrolTicks(baseTicks: number): number {
+  return Math.max(10, Math.round(baseTicks / Math.max(0.2, this.ctx.patrolRateMultiplier)));
+ }
 
  private randTicks(range: readonly [number, number]): number {
-  return secToTicks(range[0] + this.rng.next() * (range[1] - range[0]));
+  const sec = range[0] + this.rng.next() * (range[1] - range[0]);
+  return secToTicks(sec);
  }
 
- /** 巡逻频率缩放：间隔 ÷ patrolRateMultiplier（怀疑度越高访客越勤；热点 0.85x 更稀疏） */
- private patrolTicks(rawTicks: number): number {
-  return Math.max(1, Math.round(rawTicks / Math.max(0.1, this.ctx.patrolRateMultiplier)));
+ private randRange(range: readonly [number, number]): number {
+  const [lo, hi] = range;
+  return Math.round((lo + this.rng.next() * (hi - lo)) * 100) / 100;
  }
 
- private emit(ev: Omit<FeedbackEvent, 'id'>): void {
-  this.feedback.push({ id: ++this.feedbackSeq, ...ev });
+ private emit(partial: Omit<FeedbackEvent, 'id'>): void {
+  this.feedback.push({ id: this.fbSeq++, ...partial });
  }
 
- private randEventBonus(): number {
-  const [lo, hi] = STALL_PARAMS.eventBonusRange;
-  return lo + this.rng.next() * (hi - lo);
+ private hasBlockingEvent(): boolean {
+  const s = this.state;
+  return Boolean(s.crisis || s.speakerAlert || s.noPaperAlert);
  }
 
- /* ---- ILevelSession：暂停 ---- */
- pause(reason: PauseReason): void { this.pauseSet.add(reason); }
+ pause(reason: PauseReason): void {
+  this.pauseSet.add(reason);
+  this.state.shaking = false;
+ }
  resume(reason: PauseReason): void { this.pauseSet.delete(reason); }
  isPaused(): boolean { return this.pauseSet.size > 0; }
 
- /* ---- ILevelSession：统一操作入口 ---- */
  handleAction(action: LevelAction): void {
   if (this.disposed || this.result || this.isPaused()) return;
   switch (action.type) {
    case 'leave': this.leaveSafely(); break;
-   case 'stall_toggle_browse': this.toggleBrowse(action.active); break;
-   case 'stall_stretch': this.stretchLegs(); break;
+   case 'stall_tap_phone': this.tapPhone(); break;
+   case 'stall_swipe_phone': this.swipePhone(); break;
+   case 'stall_shake_start': this.startShake(); break;
+   case 'stall_shake_end': this.state.shaking = false; break;
    case 'stall_mute': this.muteSpeaker(); break;
    case 'stall_paper': this.usePaper(); break;
-   case 'stall_answer': this.answerVisitor(action.optionIndex); break;
-   default: break; // 其他关 Action 在第 1 关内静默忽略
+   case 'stall_push_lock': this.pushLock(); break;
+   case 'stall_kick_mop': this.kickMop(); break;
+   case 'stall_boss_act': this.bossAct(); break;
+   default: break;
   }
  }
 
- private toggleBrowse(active?: boolean): void {
+ private tapPhone(): void {
   const s = this.state;
-  s.browsing = active ?? !s.browsing;
-  s.feedText = s.browsing ? '继续刷手机，摸鱼收益翻倍中…' : '收起手机闭目养神中…';
+  if (this.hasBlockingEvent() || s.shaking) return;
+  const card = s.phoneCard;
+  if (card.kind === 'redpacket' && !card.claimed) {
+   card.claimed = true;
+   const bonus = this.randRange(STALL_PARAMS.redPacketBonusRange);
+   s.rawEventBonus += bonus;
+   s.combo = Math.min(1, s.combo + STALL_PARAMS.comboGainPerTap);
+   this.emit({ sfx: 'coin', haptic: 'medium', toast: `🧧抢到红包 +￥${bonus.toFixed(0)}!` });
+   return;
+  }
+  if (card.kind === 'loud_trap') {
+   this.swipePhone();
+   return;
+  }
+  s.combo = Math.min(1, s.combo + STALL_PARAMS.comboGainPerTap * 0.7);
   this.emit({ sfx: 'paper' });
  }
 
- private stretchLegs(): void {
+ private swipePhone(): void {
   const s = this.state;
-  if (s.stretchCooldownTicks > 0) {
-   s.feedText = `脚踝刚活动过，再等 ${(s.stretchCooldownTicks * TICK_SEC).toFixed(1)} 秒…`;
+  if (this.hasBlockingEvent() || s.shaking) return;
+  const prev = s.phoneCard;
+  if (prev.kind === 'loud_trap') {
+   const bonus = this.randRange(STALL_PARAMS.eventBonusRange);
+   s.rawEventBonus += bonus;
+   s.combo = Math.min(1, s.combo + STALL_PARAMS.comboGainPerTap);
+   s.phoneCard = this.nextPhoneCard();
+   this.emit({ sfx: 'clean', haptic: 'light', toast: `⚡划走外放 +￥${bonus.toFixed(0)}` });
    return;
   }
-  s.numb = Math.max(0, s.numb - STALL_PARAMS.stretchRelief);
-  s.stretchCooldownTicks = secToTicks(STALL_PARAMS.stretchCooldownSec);
-  s.feedText = '悄悄活动了下脚踝，腿麻缓解了不少！';
-  this.emit({ sfx: 'clean' });
+  s.combo = Math.min(1, s.combo + STALL_PARAMS.comboGainPerTap);
+  s.phoneCard = this.nextPhoneCard();
+  this.emit({ sfx: 'paper' });
+ }
+
+ private startShake(): void {
+  const s = this.state;
+  if (this.hasBlockingEvent()) {
+   s.shaking = false;
+   return;
+  }
+  s.shaking = true;
  }
 
  private muteSpeaker(): void {
   const s = this.state;
   if (!s.speakerAlert) return;
+  const isTutorial = Boolean(s.speakerAlert.tutorialProtected);
   s.speakerAlert = null;
-  const bonus = this.randEventBonus();
+  s.tutorialHintText = null;
+  const bonus = isTutorial ? STALL_PARAMS.firstTripEventBonus : this.randRange(STALL_PARAMS.eventBonusRange);
   s.rawEventBonus += bonus;
-  s.feedText = `极限捂住手机喇叭！虚惊一场 +￥${bonus.toFixed(2)}`;
-  this.emit({ sfx: 'clean', haptic: 'light' });
+  if (isTutorial && s.firstTripHint === 'mute') s.firstTripHint = 'tap_phone';
+  this.emit({ sfx: 'clean', haptic: 'light', toast: `🤫静音! +￥${bonus.toFixed(0)}` });
  }
 
  private usePaper(): void {
@@ -251,42 +263,84 @@ export class StallSession implements ILevelSession<StallState> {
   s.noPaperAlert = false;
   if (this.owned.has('tissue')) {
    s.rawEventBonus += STALL_PARAMS.tissueBonus;
-   s.feedText = '还好包里自带了抽纸，从容化解危机！';
+   this.emit({ sfx: 'clean', toast: `🧻自带抽纸 +￥${STALL_PARAMS.tissueBonus}` });
   } else {
    s.rawEventBonus -= STALL_PARAMS.noTissuePenalty;
-   this.flawlessRun = false;                       // 无纸将就算风险失误
-   s.feedText = '翻兜掏出一张旧超市小票将就…（摸鱼心痛）';
+   this.flawlessRun = false;
+   this.emit({ sfx: 'paper', toast: `🧾旧小票 -￥${STALL_PARAMS.noTissuePenalty}` });
   }
-  this.emit({ sfx: 'paper' });
  }
 
- private answerVisitor(optionIdx: number): void {
+ /** 危机 1：狂点顶住门板右侧金属门闩 */
+ private pushLock(): void {
   const s = this.state;
-  const v = s.visitor;
-  if (!v) return;
-  const opt = v.options[optionIdx];
-  if (!opt) return;
-  s.visitor = null;
-  if (opt.correct) {
-   const bonus = this.randEventBonus();
+  const c = s.crisis;
+  if (!c || c.kind !== 'lock') return;
+  c.lockProgress = Math.min(100, c.lockProgress + STALL_PARAMS.lockTapGain);
+  this.emit({ sfx: 'paper', haptic: 'light' });
+  if (c.lockProgress >= 100) {
+   s.crisis = null;
+   const bonus = this.randRange(STALL_PARAMS.eventBonusRange);
    s.rawEventBonus += bonus;
-   s.feedText = `${opt.reply}（成功打发 +￥${bonus.toFixed(2)}）`;
-   this.emit({ sfx: 'clean' });
+   this.emit({ sfx: 'clean', haptic: 'medium', toast: `🔒 门闩顶牢了！+￥${bonus.toFixed(0)}` });
+  }
+ }
+
+ /** 危机 2：直接把门缝里伸进来的湿拖把划走踢出去 */
+ private kickMop(): void {
+  const s = this.state;
+  const c = s.crisis;
+  if (!c || c.kind !== 'mop') return;
+  s.crisis = null;
+  const bonus = this.randRange(STALL_PARAMS.eventBonusRange);
+  s.rawEventBonus += bonus;
+  this.emit({ sfx: 'clean', haptic: 'medium', toast: `🧹 踢走拖把！+￥${bonus.toFixed(0)}` });
+ }
+
+ /** 危机 3：老周门外查岗，指针落进绿色演技区一击装病糊弄 */
+ private bossAct(): void {
+  const s = this.state;
+  const c = s.crisis;
+  if (!c || c.kind !== 'boss_qte') return;
+  const [lo, hi] = STALL_PARAMS.bossQteGreenRange;
+  const inGreen = c.qteCursor >= lo && c.qteCursor <= hi;
+  if (inGreen) {
+   s.crisis = null;
+   s.tutorialHintText = null;
+   const bonus = c.tutorialProtected ? STALL_PARAMS.firstTripEventBonus : STALL_PARAMS.bossQteBonus;
+   s.rawEventBonus += bonus;
+   if (c.tutorialProtected && s.firstTripHint === 'boss_qte') s.firstTripHint = 'tap_phone';
+   this.emit({ sfx: 'clean', haptic: 'medium', toast: `🤢 演技满分糊弄老周 +￥${bonus}` });
   } else {
+   if (c.tutorialProtected) {
+    s.tutorialHintText = '等白针滑进中间绿色区域再点！';
+    this.emit({ sfx: 'failure', haptic: 'light' });
+    return;
+   }
    this.flawlessRun = false;
-   const who = v.shoe === 'boss' ? '老板' : v.shoe === 'colleague' ? '急躁同事' : '保洁阿姨';
-   this.fail(`门外是${who}！你回了一句“${opt.text}”，当场社死被盯上！`);
+   this.fail('演技太假破音了！老周一听就不对劲，当场抓包！');
   }
  }
 
  private leaveSafely(): void {
   const s = this.state;
-  if (s.visitor && s.visitor.shoe === 'boss') {
-   this.fail('老板黑皮鞋就堵在门口呢，你这时候推门出去直接撞了个正着！');
+  if (s.crisis) {
+   if (s.crisis.tutorialProtected) {
+    s.tutorialHintText = '老周还在门外，先抓绿区装病糊弄他！';
+    this.emit({ sfx: 'failure', haptic: 'light' });
+    return;
+   }
+   this.fail(
+    s.crisis.kind === 'boss_qte'
+     ? '老周就在门口查岗，推门直接撞了个正着！'
+     : s.crisis.kind === 'lock'
+      ? '门外正拼命拧门锁呢，一开门撞个满怀！'
+      : '湿拖把还卡在门缝里，一出门滑倒社死！',
+   );
    return;
   }
   if (s.noPaperAlert) {
-   this.fail('纸还没解决呢就想提裤子跑路？社死预警！');
+   this.fail('没纸危机还没处理就想跑路？当场社死！');
    return;
   }
   const durationSec = s.tick * TICK_SEC;
@@ -307,7 +361,6 @@ export class StallSession implements ILevelSession<StallState> {
   return {
    rawTimedIncome: this.state.rawTimedIncome,
    rawEventBonus: this.state.rawEventBonus,
-   // 防窥膜耳机套装：第 1 关收益加成（数值单源于 GameConfig 商品表）
    gearIncomeBonus: this.owned.has('privacy_headset') ? (SHOP_ITEM_MAP.get('privacy_headset')?.incomeBonus ?? 0) : 0,
   };
  }
@@ -315,6 +368,7 @@ export class StallSession implements ILevelSession<StallState> {
  private fail(reason: string): void {
   if (this.result) return;
   this.flawlessRun = false;
+  this.state.shaking = false;
   this.result = {
    levelId: 'stall',
    outcome: 'busted',
@@ -326,37 +380,59 @@ export class StallSession implements ILevelSession<StallState> {
   this.emit({ sfx: 'failure', haptic: 'heavy' });
  }
 
- /* ---- 访客生成：真随机类型 + 随机话术组 + 打乱选项（V2.1 痛点③） ---- */
- private spawnVisitor(forcedBoss = false): void {
+ private spawnCrisis(forcedKind?: CrisisKind, tutorialProtected = false): void {
   const s = this.state;
-  const shoe: ShoeType = forcedBoss ? 'boss'
-   : (['boss', 'colleague', 'cleaner'] as ShoeType[])[Math.floor(this.rng.next() * 3)];
-  // 前台小妹人脉：保洁自动放行（不生成访客，直接播报）
-  if (shoe === 'cleaner' && this.owned.has('receptionist_milktea')) {
-   s.feedText = '保洁阿姨来了——前台小妹帮忙打了招呼，自动放行！';
-   this.emit({ sfx: 'clean' });
+  const kind: CrisisKind = forcedKind ?? (['lock', 'mop', 'boss_qte'] as CrisisKind[])[Math.floor(this.rng.next() * 3)];
+
+  // 前台小妹人脉：保洁拖地自动放行
+  if (!tutorialProtected && kind === 'mop' && this.owned.has('receptionist_milktea')) {
+   this.emit({ sfx: 'clean', toast: '🥤前台打招呼，保洁绕过这间！' });
    return;
   }
-  const sets = shoe === 'boss' ? BOSS_SETS : shoe === 'colleague' ? COLLEAGUE_SETS : CLEANER_SETS;
-  const set = sets[Math.floor(this.rng.next() * sets.length)];
-  // Fisher-Yates 打乱正确答案位置
-  const options = [set.correct, ...set.wrong];
-  for (let i = options.length - 1; i > 0; i--) {
-   const j = Math.floor(this.rng.next() * (i + 1));
-   [options[i], options[j]] = [options[j], options[i]];
-  }
-  s.visitor = {
+
+  const nowSec = s.tick * TICK_SEC;
+  const late = nowSec >= 30;
+  const winSec = kind === 'lock'
+   ? (late ? STALL_PARAMS.lockWindowLateSec : STALL_PARAMS.lockWindowSec)
+   : kind === 'mop'
+    ? (late ? STALL_PARAMS.mopWindowLateSec : STALL_PARAMS.mopWindowSec)
+    : (late ? STALL_PARAMS.bossQteWindowLateSec : STALL_PARAMS.bossQteWindowSec);
+
+  s.shaking = false;
+  s.crisis = {
    id: this.nextId++,
-   shoe,
-   line: set.line,
-   options,
+   kind,
    elapsed: 0,
-   duration: secToTicks(STALL_PARAMS.visitorAnswerWindowSec),
+   duration: secToTicks(winSec),
+   lockProgress: 20,
+   qteCursor: 0.08,
+   qteDir: 1,
+   tutorialProtected,
   };
-  this.emit({ sfx: 'foot', haptic: shoe === 'boss' ? 'medium' : 'light' });
+  this.emit({ sfx: 'foot', haptic: kind === 'boss_qte' ? 'medium' : 'light' });
  }
 
- /* ---- ILevelSession：固定步长推进（由 FixedStepClock 驱动） ---- */
+ private triggerSpeakerAlert(tutorialProtected = false): void {
+  const s = this.state;
+  if (!tutorialProtected && s.headsetShieldLeft > 0) {
+   s.headsetShieldLeft--;
+   const bonus = this.randRange(STALL_PARAMS.eventBonusRange);
+   s.rawEventBonus += bonus;
+   this.emit({ sfx: 'clean', haptic: 'light', toast: `🎧耳机挡住外放 +￥${bonus.toFixed(0)}` });
+   return;
+  }
+  s.shaking = false;
+  const winSec = this.owned.has('privacy_headset')
+   ? STALL_PARAMS.headsetMuteWindowSec
+   : STALL_PARAMS.speakerMuteWindowSec;
+  s.speakerAlert = {
+   elapsed: 0,
+   duration: secToTicks(winSec),
+   tutorialProtected,
+  };
+  this.emit({ sfx: 'failure', haptic: 'medium', toast: '🔊 快捂住手机！' });
+ }
+
  step(ticks = 1): void {
   for (let n = 0; n < ticks; n++) {
    const s = this.state;
@@ -365,65 +441,118 @@ export class StallSession implements ILevelSession<StallState> {
    s.tick++;
    const toSec = s.tick * TICK_SEC;
 
-   // 1. 原始收益：基础秒薪 × 时间倍率分段积分（0~15s 1.0x / 15~30s 1.6x / 30s+ 2.5x）
-   const pay = s.browsing ? STALL_PARAMS.browsePayPerSec : STALL_PARAMS.idlePayPerSec;
+   // 1. 纯操作驱动收益：不刷手机 / 活动腿脚 / 应对危机期间秒薪为 0
+   const activeBrowsing = !s.shaking && !this.hasBlockingEvent() && s.combo > 0;
+   const pay = activeBrowsing
+    ? STALL_PARAMS.activeBasePayPerSec + s.combo * (STALL_PARAMS.activeMaxPayPerSec - STALL_PARAMS.activeBasePayPerSec)
+    : STALL_PARAMS.idlePayPerSec;
    s.rawTimedIncome += pay * integrateTimeMultiplier(fromSec, toSec);
 
-   if (s.browsing && s.tick % 220 === 0) {
-    s.feedText = FEED_TOPICS[Math.floor(this.rng.next() * FEED_TOPICS.length)];
+   // 2. 连击槽缓慢衰减（突发事件期间暂停衰减）
+   if (!this.hasBlockingEvent() && s.combo > 0) {
+    s.combo = Math.max(0, s.combo - STALL_PARAMS.comboDecayPerSec * TICK_SEC);
    }
 
-   // 2. 脚踝冷却递减
-   if (s.stretchCooldownTicks > 0) s.stretchCooldownTicks--;
-
-   // 3. 腿麻累积（V2.1 无脚凳道具，固定速率）
-   s.numb = Math.min(100, s.numb + (100 / STALL_PARAMS.numbFullSec) * TICK_SEC);
-   if (s.numb >= 100) {
-    this.fail('蹲太久双腿彻底麻透站不起来，最后被同事架出厕所，当场社死！');
-    return;
-   }
-
-   // 4. 突发手机外放（防窥膜耳机套装免疫；仅刷手机时）
-   const headset = this.owned.has('privacy_headset');
-   if (s.browsing && !headset && !s.speakerAlert && !s.visitor) {
-    if (--this.speakerCooldown <= 0) {
-     s.speakerAlert = { elapsed: 0, duration: secToTicks(STALL_PARAMS.speakerMuteWindowSec), text: '🔊 手机突然跳出最大音量广告！' };
-     this.speakerCooldown = this.randTicks(STALL_PARAMS.speakerGapRange);
-     this.emit({ sfx: 'failure', haptic: 'medium', toast: '快捂住手机！' });
-    }
-   }
-   if (s.speakerAlert) {
-    s.speakerAlert.elapsed++;
-    if (s.speakerAlert.elapsed >= s.speakerAlert.duration) {
-     s.speakerAlert = null;
-     this.flawlessRun = false;                     // 外放漏接算风险失误
-     s.feedText = '外放声震天响！糟糕，把老板引过来了！';
-     this.spawnVisitor(true);
-    }
-   }
-
-   // 5. 没纸危机（每趟至多一次，约 14 秒，50% 概率；自带抽纸从容化解）
-   if (!this.paperChecked && toSec >= STALL_PARAMS.paperCrisisAtSec) {
-    this.paperChecked = true;
-    if (this.rng.next() < STALL_PARAMS.paperCrisisChance) {
-     s.noPaperAlert = true;
-     this.emit({ sfx: 'paper', toast: '卷纸用完了！' });
-    }
-   }
-
-   // 6. 门外访客（真随机间隔 × 巡逻频率倍率：怀疑度加速 / 热点减速）
-   if (!s.visitor && !s.speakerAlert) {
-    if (--this.visitorCooldown <= 0) {
-     this.spawnVisitor(false);
-     this.visitorCooldown = this.patrolTicks(this.randTicks(STALL_PARAMS.visitorGapRange));
-    }
-   } else if (s.visitor) {
-    s.visitor.elapsed++;
-    if (s.visitor.elapsed >= s.visitor.duration) {
-     const v = s.visitor;
-     s.visitor = null;
-     this.fail(v.shoe === 'boss' ? '半天没回声，老板推门发现你躲在厕所刷手机！' : '半天没吱声，外面以为里面没人晕倒了直接叫来保安！');
+   // 3. 活动腿脚降腿麻
+   if (this.hasBlockingEvent()) s.shaking = false;
+   if (s.shaking) {
+    s.numb = Math.max(0, s.numb - STALL_PARAMS.legShakeNumbReliefPerSec * TICK_SEC);
+   } else {
+    const numbRate = (100 / STALL_PARAMS.numbFullSec) * (s.isFirstTrip && !this.ftScriptDone ? 0.4 : 1);
+    s.numb = Math.min(100, s.numb + numbRate * TICK_SEC);
+    if (s.numb >= 100) {
+     this.fail('蹲太久双腿麻透站不起来，被同事架出厕所，当场社死！');
      return;
+    }
+   }
+
+   // 4. 手机屏外放陷阱倒计时
+   if (!this.hasBlockingEvent() && !s.shaking && s.phoneCard.kind === 'loud_trap') {
+    s.phoneCard.trapElapsed++;
+    if (s.phoneCard.trapElapsed >= s.phoneCard.trapDuration) {
+     s.phoneCard = this.makeCard('video');
+     this.triggerSpeakerAlert(false);
+    }
+   }
+
+   // 5. 首趟脚本 vs 常规物理危机循环
+   if (s.isFirstTrip && !this.ftScriptDone) {
+    if (!this.ftSpeakerFired && toSec >= STALL_PARAMS.firstTripSpeakerAtSec) {
+     this.ftSpeakerFired = true;
+     s.firstTripHint = 'mute';
+     this.triggerSpeakerAlert(true);
+    } else if (!this.ftBossFired && !s.speakerAlert && toSec >= STALL_PARAMS.firstTripBossAtSec) {
+     this.ftBossFired = true;
+     s.firstTripHint = 'boss_qte';
+     this.spawnCrisis('boss_qte', true);
+    } else if (toSec >= STALL_PARAMS.firstTripLeaveHintAtSec && !s.speakerAlert && !s.crisis) {
+     s.firstTripHint = 'leave';
+     this.ftScriptDone = true;
+     this.crisisCooldown = this.patrolTicks(secToTicks(7.5));
+    }
+   } else {
+    if (!s.isFirstTrip && !this.paperChecked && toSec >= STALL_PARAMS.paperCrisisAtSec) {
+     this.paperChecked = true;
+     if (this.rng.next() < STALL_PARAMS.paperCrisisChance) {
+      s.shaking = false;
+      s.noPaperAlert = true;
+      this.emit({ sfx: 'paper', toast: '🧻 卷纸用完了！' });
+     }
+    }
+    if (!s.crisis && !s.speakerAlert) {
+     if (--this.crisisCooldown <= 0) {
+      this.spawnCrisis(undefined, false);
+      this.crisisCooldown = this.patrolTicks(this.randTicks(STALL_PARAMS.visitorGapRange));
+     }
+    }
+   }
+
+   // 6. 外放警报倒计时
+   if (s.speakerAlert) {
+    if (s.speakerAlert.tutorialProtected) {
+     s.speakerAlert.elapsed = Math.min(s.speakerAlert.duration - 1, s.speakerAlert.elapsed + 1);
+     if (s.speakerAlert.elapsed >= s.speakerAlert.duration - 1) {
+      s.tutorialHintText = '快点中间红色按钮捂住静音！';
+     }
+    } else {
+     s.speakerAlert.elapsed++;
+     if (s.speakerAlert.elapsed >= s.speakerAlert.duration) {
+      s.speakerAlert = null;
+      this.flawlessRun = false;
+      this.spawnCrisis('boss_qte', false);
+     }
+    }
+   }
+
+   // 7. 3 种物理危机推进（lock 回滑 / boss_qte 指针摆动 / 超时判定）
+   if (s.crisis) {
+    const c = s.crisis;
+    if (c.kind === 'lock') {
+     c.lockProgress = Math.max(0, c.lockProgress - STALL_PARAMS.lockDrainPerSec * TICK_SEC);
+    } else if (c.kind === 'boss_qte') {
+     c.qteCursor += c.qteDir * STALL_PARAMS.bossQteSpeed * TICK_SEC;
+     if (c.qteCursor >= 1) { c.qteCursor = 1; c.qteDir = -1; }
+     else if (c.qteCursor <= 0) { c.qteCursor = 0; c.qteDir = 1; }
+    }
+
+    if (c.tutorialProtected) {
+     c.elapsed = Math.min(c.duration - 1, c.elapsed + 1);
+     if (c.elapsed >= c.duration - 1) {
+      s.tutorialHintText = '白针进绿区时点 🤢 装肚子疼！';
+     }
+    } else {
+     c.elapsed++;
+     if (c.elapsed >= c.duration) {
+      s.crisis = null;
+      this.fail(
+       c.kind === 'lock'
+        ? '没顶住金属门闩！门被猛地拉开当场社死！'
+        : c.kind === 'mop'
+         ? '湿拖把直接捅到鞋面上，保洁推门当场社死！'
+         : '半天没回声，老周敲门发现你在里面摸鱼！',
+      );
+      return;
+     }
     }
    }
   }

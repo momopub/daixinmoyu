@@ -96,14 +96,17 @@ export class AppRoot extends Component {
   if (this.dead) return;
 
   this.deskView = new DeskView(this.node, {
+   onIntroStamp: () => {
+    this.audio.play('failure');
+    this.platform.vibrateShort('medium');
+    this.fxLayer?.triggerShake(this.deskView.root, 0.22, 12);
+   },
    onIntroNext: () => {
-    this.introStep++;
+    this.profile.run.introSeen = true;
+    this.save();
     this.audio.play('paper');
-    if (this.introStep >= 3) {
-     this.profile.run.introSeen = true;
-     this.save();
-     this.switchState('DESK');
-    }
+    // 黄金 15 秒钩子：点击「立刻带薪摸回来！」直接进入第 1 关脚本首趟
+    this.enterLevel('stall');
    },
    onEnterLevel: lvl => this.enterLevel(lvl),
    onOpenModal: m => {
@@ -187,11 +190,27 @@ export class AppRoot extends Component {
   });
 
   this.stallView = new StallView(this.node, {
-   onBrowseToggle: () => this.session?.handleAction({ type: 'stall_toggle_browse' }),
-   onStretch: () => this.session?.handleAction({ type: 'stall_stretch' }),
+   onTapPhone: (x, y) => {
+    this.session?.handleAction({ type: 'stall_tap_phone' });
+    this.fxLayer?.spawnFloatCash(x, Math.max(220, y - 28), '+￥', UI_COLORS.green, 28);
+   },
+   onSwipePhone: (x, y) => {
+    this.session?.handleAction({ type: 'stall_swipe_phone' });
+    this.fxLayer?.spawnFloatCash(x, Math.max(220, y - 34), '↑ 刷屏!', UI_COLORS.green, 26);
+   },
+   onShakeStart: () => this.session?.handleAction({ type: 'stall_shake_start' }),
+   onShakeEnd: () => this.session?.handleAction({ type: 'stall_shake_end' }),
    onMute: () => this.session?.handleAction({ type: 'stall_mute' }),
    onPaper: () => this.session?.handleAction({ type: 'stall_paper' }),
-   onAnswer: i => this.session?.handleAction({ type: 'stall_answer', optionIndex: i }),
+   onPushLock: (x, y) => {
+    this.session?.handleAction({ type: 'stall_push_lock' });
+    this.fxLayer?.spawnFloatCash(x, Math.max(240, y - 24), '🔒 顶住!', UI_COLORS.orange, 26);
+   },
+   onKickMop: (x, y) => {
+    this.session?.handleAction({ type: 'stall_kick_mop' });
+    this.fxLayer?.spawnFloatCash(x, Math.max(260, y - 30), '🧹 踢飞!', UI_COLORS.green, 30);
+   },
+   onBossAct: () => this.session?.handleAction({ type: 'stall_boss_act' }),
    onLeave: () => this.session?.handleAction({ type: 'leave' }),
    onGoShop: () => {
     this.audio.play('paper');
@@ -449,14 +468,18 @@ export class AppRoot extends Component {
    for (const ev of this.session.drainFeedback()) {
     if (ev.sfx) this.audio.play(ev.sfx);
     if (ev.haptic) this.platform.vibrateShort(ev.haptic);
-    if (ev.sfx === 'coin' || ev.sfx === 'success') {
-     this.fxLayer?.spawnFloatCash(360, 420, '+￥', UI_COLORS.green, 32);
-    } else if (ev.sfx === 'failure') {
-     this.fxLayer?.triggerShake(this.stallView.root, 0.26, 12);
+    if (ev.toast) {
+     const col = ev.sfx === 'failure' ? UI_COLORS.red : UI_COLORS.green;
+     this.fxLayer?.spawnFloatCash(360, 310, ev.toast, col, 28);
+    }
+    if (ev.sfx === 'failure') {
+     this.fxLayer?.triggerShake(this.stallView.root, 0.24, 11);
     }
    }
    const st = this.session.state;
-   const danger = st.speakerAlert ? 0.9 : st.numb >= 75 ? (st.numb - 65) / 35 : 0;
+   const danger = st.speakerAlert || st.phoneCard.kind === 'loud_trap'
+    ? 0.85
+    : st.numb >= 75 ? (st.numb - 65) / 35 : 0;
    this.fxLayer?.setDangerVignette(danger);
 
    const result = this.session.getResult();

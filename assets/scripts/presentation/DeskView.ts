@@ -44,6 +44,7 @@ export interface DeskSnapshot {
 
 export interface DeskViewCallbacks {
  onIntroNext(): void;
+ onIntroStamp?(): void;
  onEnterLevel(level: PlayableLevelId): void;
  onOpenModal(modal: DeskModal): void;
  onCloseModal(): void;
@@ -99,9 +100,11 @@ export class DeskView implements IScreenView<DeskSnapshot> {
  private pending: HitZone | null = null;
  private pressedKey: string | null = null;
 
- // 余额滚动插值状态
+ // 余额滚动插值与开场动画计时状态
  private displayCash = -1;
  private lastTickMs = 0;
+ private introElapsed = 0;
+ private introStampPlayed = false;
 
  constructor(canvas: Node, private readonly cb: DeskViewCallbacks) {
   this.root = uiGroup(canvas, 'DeskRoot');
@@ -195,14 +198,17 @@ export class DeskView implements IScreenView<DeskSnapshot> {
   if (this.displayCash < 0) this.displayCash = run.cash;
   else this.displayCash = animateCounter(this.displayCash, run.cash, dt);
 
-  /* ---- 开场 3 条通知（第 2 批将升级为 3 秒盖章直进局） ---- */
+  /* ---- 开场：0~3 秒视觉冲击钩子（高清工位 + 考勤扣款通知 + 绩效-￥200红印砸屏 → 直接进局） ---- */
   if (!run.introSeen) {
    this.bgArtNode.active = true;
    this.fgArtNode.active = false;
+   this.introElapsed += dt;
    this.renderIntro(snap);
    this.pool.end();
    return;
   }
+  this.introElapsed = 0;
+  this.introStampPlayed = false;
 
   this.bgArtNode.active = true;
   this.fgArtNode.active = true;
@@ -466,21 +472,52 @@ export class DeskView implements IScreenView<DeskSnapshot> {
   return map[id] ?? '✨ 解锁新内容！';
  }
 
- /* ---- 开场：轻立体通知卡（第 2 批将升级为 3 秒盖章直进局） ---- */
- private renderIntro(snap: DeskSnapshot): void {
-  uiDim(this.uiG);
-  const card: Box = { x: 52, y: 360, w: 616, h: 430 };
-  uiCard(this.uiG, card, UI_COLORS.cardBg, UI_COLORS.cardStroke, 24);
-  const step = Math.min(snap.introStep, INTRO_NOTIFICATIONS.length - 1);
-  this.pool.dyn('📱 工位消息', { x: 84, y: 392, w: 552, h: 44, size: 28, color: UI_COLORS.textPrimary, bold: true, align: Label.HorizontalAlign.CENTER });
-  uiRect(this.uiG, { x: 84, y: 454, w: 552, h: 196 }, '#F4EFE6', UI_COLORS.cardStroke, 16, 1.5);
-  this.pool.dyn(INTRO_NOTIFICATIONS[step], { x: 108, y: 472, w: 504, h: 160, size: 24, color: UI_COLORS.textPrimary });
-  const btn: Box = { x: 150, y: 678, w: 420, h: 80 };
-  const dy = uiButton3D(this.uiG, btn, UI_COLORS.orange, UI_COLORS.orangeShadow, this.isPressed('intro'), 20);
-  this.pool.dyn(step < INTRO_NOTIFICATIONS.length - 1 ? `继续 (${step + 1}/${INTRO_NOTIFICATIONS.length})` : '开始带薪摸鱼！', {
-   x: btn.x, y: btn.y + dy, w: btn.w, h: btn.h, size: 26, color: '#3B240B', bold: true, align: Label.HorizontalAlign.CENTER,
-  });
-  this.zones.push({ x: 0, y: 0, w: DESIGN_W, h: DESIGN_H, id: 'intro' });
+ /* ---- 开场：黄金 3 秒视觉冲击钩子（高清工位 + 考勤通知滑入 + 绩效 -￥200 红印砸屏） ---- */
+ private renderIntro(_snap: DeskSnapshot): void {
+  const t = this.introElapsed;
+  // 轻度暗角突出开场冲击，保留温暖高清工位底图
+  uiRect(this.uiG, { x: 0, y: 0, w: DESIGN_W, h: DESIGN_H }, '#1F1A1555', undefined, 0);
+
+  // 1. 顶部考勤通知条自动滑下（0 ~ 0.45s）
+  const slideT = Math.min(1, t / 0.42);
+  const easeSlide = 1 - (1 - slideT) * (1 - slideT);
+  const notiY = -120 + easeSlide * 184;
+  const noti: Box = { x: 36, y: notiY, w: 648, h: 112 };
+  uiCard(this.uiG, noti, '#FAF8F4FA', '#E8523F', 22);
+  uiRect(this.uiG, { x: noti.x + 20, y: noti.y + 24, w: 64, h: 64 }, '#EE653B', undefined, 16);
+  this.pool.dyn('!', { x: noti.x + 20, y: noti.y + 20, w: 64, h: 72, size: 42, color: '#FFFFFF', bold: true, align: Label.HorizontalAlign.CENTER });
+  this.pool.dyn('福报科技 · 考勤通知', { x: noti.x + 102, y: noti.y + 18, w: 460, h: 34, size: 22, color: UI_COLORS.textSecondary, bold: true });
+  this.pool.dyn('今日迟到 1 分钟，按制度扣绩效', { x: noti.x + 102, y: noti.y + 56, w: 520, h: 38, size: 25, color: UI_COLORS.textPrimary, bold: true });
+
+  // 2. 0.55s 红印「绩效 -￥200」砸屏登场
+  if (t >= 0.55) {
+   if (!this.introStampPlayed) {
+    this.introStampPlayed = true;
+    this.cb.onIntroStamp?.();
+   }
+   const stampT = Math.min(1, (t - 0.55) / 0.16);
+   const scaleBump = 1 + (1 - stampT) * 0.25;
+   const sw = Math.round(460 * scaleBump);
+   const sh = Math.round(176 * scaleBump);
+   const sx = Math.round((DESIGN_W - sw) / 2);
+   const sy = Math.round(480 - sh / 2);
+   uiRect(this.fx, { x: sx, y: sy, w: sw, h: sh }, '#FFF5F3F2', '#D93829', 22, 6);
+   uiRect(this.fx, { x: sx + 10, y: sy + 10, w: sw - 20, h: sh - 20 }, '#00000000', '#D93829', 16, 2.5);
+   this.pool.dyn('绩效扣款', { x: sx, y: sy + 20, w: sw, h: 44, size: 28, color: '#C92B1D', bold: true, align: Label.HorizontalAlign.CENTER });
+   this.pool.dyn('-￥200', { x: sx, y: sy + 68, w: sw, h: 86, size: 68, color: '#D93829', bold: true, align: Label.HorizontalAlign.CENTER });
+  }
+
+  // 3. 底部唯一呼吸行动大按钮（0.85s 后亮起；点击直接进第 1 关脚本首趟）
+  if (t >= 0.85) {
+   const pulse = Math.sin((t - 0.85) * 6) * 4;
+   const btn: Box = { x: 96, y: 1030 + Math.round(pulse * 0.5), w: 528, h: 108 };
+   const dy = uiButton3D(this.uiG, btn, UI_COLORS.orange, UI_COLORS.orangeShadow, this.isPressed('intro'), 26);
+   this.pool.dyn('🚽  立刻带薪摸回来！', {
+    x: btn.x, y: btn.y + dy, w: btn.w, h: btn.h,
+    size: 34, color: '#3B240B', bold: true, align: Label.HorizontalAlign.CENTER,
+   });
+   this.zones.push({ x: 0, y: 0, w: DESIGN_W, h: DESIGN_H, id: 'intro' });
+  }
  }
 
  /* ---- 互斥子弹窗（统一现代轻立体风 + 弹性进场） ---- */

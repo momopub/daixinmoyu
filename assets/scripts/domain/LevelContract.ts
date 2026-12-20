@@ -8,20 +8,23 @@ import type { FeedbackEvent, LevelId, PauseReason, StageId } from './Types';
 
 export type LevelAction =
  | { type: 'leave' }                                           // 通用：安全撤离
- // 第 1 关：带薪如厕
- | { type: 'stall_toggle_browse'; active?: boolean }
- | { type: 'stall_stretch' }
- | { type: 'stall_mute' }
- | { type: 'stall_paper' }
- | { type: 'stall_answer'; optionIndex: number }
- // 第 2 关：带薪打游戏
+ // 第 1 关：1 号隔间（V2.2 纯物理微操：刷视频/抢红包/划走外放 + 顶门闩/踢拖把/老周QTE装病 + 活动腿脚）
+ | { type: 'stall_tap_phone' }                                 // 点击手机屏（抢红包或轻点蓄能）
+ | { type: 'stall_swipe_phone' }                               // 上滑手机屏（切下一条短视频 / 划走外放陷阱）
+ | { type: 'stall_shake_start' }                               // 按住活动腿脚降腿麻（期间停止跳钱）
+ | { type: 'stall_shake_end' }                                 // 松开恢复刷屏
+ | { type: 'stall_mute' }                                      // 捂住手机静音
+ | { type: 'stall_paper' }                                     // 处理没纸危机
+ | { type: 'stall_push_lock' }                                 // 狂点顶住门板右侧金属门闩
+ | { type: 'stall_kick_mop' }                                  // 划走/踢出门缝湿拖把
+ | { type: 'stall_boss_act' }                                  // 老周查岗时抓绿区装病 QTE
+ // 第 2 关：工位打游戏（V2.2 按住拖动 + 松手切屏 + 狂点演戏）
  | { type: 'work_hold_start' }
  | { type: 'work_hold_end' }
- | { type: 'work_tap_attack' }
- | { type: 'work_switch_excel' }
- // 第 3 关：带薪买咖啡（下楼放风 + 错峰突发反应）
- | { type: 'coffee_advance' }
- | { type: 'coffee_choose'; optionIndex: 0 | 1 }
+ | { type: 'work_fake_type' }
+ // 第 3 关：楼下买咖啡（V2.2 按住前进 + 松手躲掩体 + 右滑回群）
+ | { type: 'coffee_walk_start' }
+ | { type: 'coffee_walk_end' }
  | { type: 'coffee_reply_chat' }
  // 终极反转关：老板巡逻
  | { type: 'patrol_catch'; slotIndex: number }
@@ -43,6 +46,8 @@ export interface LevelStartContext {
  hotspotIncomeMultiplier: number;
  /** 已购永久道具 ID 集合（装备/人脉/生活物件） */
  ownedItemIds: ReadonlySet<string>;
+ /** 是否为一周目首次进入本关（第 1 关走黄金 15 秒脚本首趟，第 2/3 关走 5 秒内联手势引导） */
+ isFirstTrip?: boolean;
 }
 
 /** 关卡上报的原始收益数据（未乘阶段/热点/翻车折扣，避免口径漂移） */

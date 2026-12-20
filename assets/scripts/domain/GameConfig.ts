@@ -111,7 +111,7 @@ export interface ShopItemDef {
 export const SHOP_ITEMS: readonly ShopItemDef[] = [
  // A. 摸鱼装备（6 件）
  { id: 'tissue', name: '自带抽纸', category: 'gear', price: 20, unlockStage: 1, level: 'stall', icon: '🧻', shortTag: '免没纸 · +￥5', desc: '第 1 关彻底化解没纸危机并额外 +￥5（受倍率加成）' },
- { id: 'privacy_headset', name: '防窥膜耳机', category: 'gear', price: 55, unlockStage: 1, level: 'stall', incomeBonus: 0.2, icon: '🎧', shortTag: '防外放 · 收益+20%', desc: '第 1 关免疫手机突发外放，且第 1 关收益 +20%' },
+ { id: 'privacy_headset', name: '防窥膜耳机', category: 'gear', price: 55, unlockStage: 1, level: 'stall', incomeBonus: 0.2, icon: '🎧', shortTag: '挡1次外放 · 收益+20%', desc: '第 1 关每趟自动挡 1 次外放，后续静音窗延长至 3.2s，且第 1 关收益 +20%' },
  { id: 'silent_mousepad', name: '静音鼠标垫', category: 'gear', price: 350, unlockStage: 2, level: 'game_work', icon: '🖱️', shortTag: '老板靠近 -30%', desc: '第 2 关老板巡逻靠近速度 -30%' },
  { id: 'auto_switch_script', name: '自动切屏脚本', category: 'gear', price: 800, unlockStage: 2, level: 'game_work', icon: '⌨️', shortTag: '切屏连击衰减减半', desc: '第 2 关切回 Excel 时连击不立即清零（衰减速度减半）' },
  { id: 'ai_reply_plugin', name: 'AI 敷衍插件', category: 'gear', price: 5_000, unlockStage: 3, level: 'coffee', icon: '🤖', shortTag: '催表反应 +2秒', desc: '第 3 关工作群催表自动缓冲 +2 秒' },
@@ -191,38 +191,56 @@ export const INTRO_NOTIFICATIONS: readonly string[] = [
 ];
 
 /* ============ 八、各关参数配置段（Batch 2/4/5/6 逐批充实） ============ */
-/** 第 1 关：带薪如厕（V2.1 完全体参数，Batch 2 已接入） */
+/** 第 1 关：1 号隔间（V2.2 纯动作微操参数：刷短视频/抢红包/划走外放陷阱 + 活动腿脚） */
 export const STALL_PARAMS = {
- /** 基础秒薪：刷手机 ￥1.40/s，收起 ￥0.60/s */
- browsePayPerSec: 1.4,
- idlePayPerSec: 0.6,
- /** 单次事件奖励 ￥3~4（答对/捂外放；IRng 抽取） */
+ /** 纯操作驱动：不刷手机/活动腿脚时 ￥0/s（钱完全不涨）；上滑刷屏活跃期 ￥1.10/s → 满连击 ￥1.55/s */
+ idlePayPerSec: 0,
+ activeBasePayPerSec: 1.1,
+ activeMaxPayPerSec: 1.55,
+ comboMaxBonusRatio: 0.4,
+ /** 每次上滑切视频增加连击槽 28%，约 3.0s 缓慢衰减至 0（防累手） */
+ comboGainPerTap: 0.28,
+ comboDecayPerSec: 0.33,
+ /** 单次常规事件奖励 ￥3~4（看鞋秒反应/捂外放/划走外放陷阱） */
  eventBonusRange: [3, 4] as const,
- /** 活动脚踝冷却 3 秒（修复原型痛点①） */
- stretchCooldownSec: 3,
- /** 活动脚踝单次缓解腿麻量 */
- stretchRelief: 32,
- /** 手机外放捂住窗口 1.9 秒 */
- speakerMuteWindowSec: 1.9,
- /** 门缝访客应答窗口 5.2 秒 */
- visitorAnswerWindowSec: 5.2,
- /** 每类访客 3 组话术（修复原型痛点③） */
- dialogueSetsPerVisitor: 3,
+ /** 手机群红包暴击奖励 ￥4~7 */
+ redPacketBonusRange: [4, 7] as const,
+ /** 手机外放陷阱视频：1.8s 内上滑划走即可丝滑躲避 */
+ loudTrapSwipeWindowSec: 1.8,
+ /** 活动腿脚降腿麻速率（无违和噪音条，代价为暂停刷屏收益） */
+ legShakeNumbReliefPerSec: 34,
+ /** 手机外放捂住窗口：无耳机 3.0s / 防窥膜耳机 4.5s */
+ speakerMuteWindowSec: 3.0,
+ headsetMuteWindowSec: 4.5,
+ /** 3 种物理突发危机参数（彻底替代旧看鞋三选一） */
+ lockWindowSec: 4.5,
+ lockWindowLateSec: 3.5,
+ lockTapGain: 28,
+ lockDrainPerSec: 8,
+ mopWindowSec: 4.5,
+ mopWindowLateSec: 3.5,
+ bossQteWindowSec: 5.0,
+ bossQteWindowLateSec: 3.8,
+ bossQteGreenRange: [0.30, 0.70] as const,
+ bossQteSpeed: 0.92,
+ bossQteBonus: 5,
  /** 自带抽纸化解危机额外奖励（rawEventBonus，受倍率加成） */
  tissueBonus: 5,
  /** 无抽纸将就旧小票的原始收益扣减 */
  noTissuePenalty: 3,
- /** 腿麻基础充满时长（秒，原型 ~47s 基准） */
+ /** 腿麻基础充满时长（秒） */
  numbFullSec: 47,
- /** 首个访客到来前静默期（秒） */
- firstVisitorDelaySec: 4.4,
- /** 访客间隔基础值（秒，IRng 在 [min,max] 抽取） */
- visitorGapRange: [3.0, 5.6] as const,
- /** 外放冷却基础值（秒，IRng 抽取） */
- speakerGapRange: [3.4, 5.2] as const,
+ /** 访客间隔拉长（张弛有度：30 秒约来 2~3 次，不连环打断刷手机） */
+ firstVisitorDelaySec: 6.5,
+ visitorGapRange: [7.5, 11.5] as const,
  /** 没纸危机触发时点（秒，每趟至多一次，50% 概率） */
- paperCrisisAtSec: 14,
+ paperCrisisAtSec: 16,
  paperCrisisChance: 0.5,
+ /** 黄金 15 秒首趟脚本节点（秒）与单次教学事件奖励（确保首趟总入账 ￥35~45） */
+ firstTripSpeakerAtSec: 5,
+ firstTripBossAtSec: 10,
+ firstTripLeaveHintAtSec: 15,
+ firstTripEventBonus: 10,
  /** 固定步长毫秒 */
  tickMs: 20,
 } as const;

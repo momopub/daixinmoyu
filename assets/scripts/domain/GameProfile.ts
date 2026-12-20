@@ -229,6 +229,7 @@ export class GameProfile {
    isHotspot,
    hotspotIncomeMultiplier: isHotspot ? HOTSPOT_INCOME_MULTIPLIER : 1.0,
    ownedItemIds: new Set(this.run.ownedItemIds),
+   isFirstTrip: this.meta.totalRuns === 0 && this.run.levelPlayCounts[levelId] === 0,
   };
  }
 
